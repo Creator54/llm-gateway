@@ -17,12 +17,32 @@ const SETUP_TIMEOUT: Duration = Duration::from_secs(60);
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>;
 
 pub struct Child {
-    stdin: AsyncMutex<ChildStdin>,
+    stdin: Arc<AsyncMutex<ChildStdin>>,
     pending: Pending,
     next: AtomicU64,
     last_used: Mutex<Instant>,
-    // Dropping the handle kills the process (`kill_on_drop`).
-    _process: Process,
+    process: Process,
+}
+
+impl Drop for Child {
+    // `npx` and `docker run` leave grandchildren; the server runs in its own process group.
+    fn drop(&mut self) {
+        if let Some(pid) = self.process.id() {
+            // SAFETY: plain syscall on a group this process created.
+            unsafe {
+                libc::killpg(pid as libc::pid_t, libc::SIGTERM);
+            }
+        }
+    }
+}
+
+/// Removes a request's waiter if its future is dropped (client went away, timeout).
+struct Waiter<'a>(&'a Pending, u64);
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+    }
 }
 
 impl Child {
@@ -34,6 +54,7 @@ impl Child {
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
+            .process_group(0)
             .kill_on_drop(true);
         for var in ["PATH", "HOME"]
             .iter()
@@ -51,20 +72,29 @@ impl Child {
         let stdout = process.stdout.take().context("child stdout")?;
         let stderr = process.stderr.take().context("child stderr")?;
         let pending: Pending = Arc::default();
-        tokio::spawn(read_replies(BufReader::new(stdout), Arc::clone(&pending)));
+        let stdin = Arc::new(AsyncMutex::new(stdin));
+        tokio::spawn(read_replies(
+            BufReader::new(stdout),
+            Arc::clone(&pending),
+            Arc::clone(&stdin),
+        ));
+        // Drain stderr so a chatty server never blocks; its text may echo tool arguments, so
+        // only the line count is kept.
         let label = name.to_owned();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                tracing::debug!(server = %label, "{line}");
+            let mut n = 0u64;
+            while let Ok(Some(_)) = lines.next_line().await {
+                n += 1;
             }
+            tracing::debug!(server = %label, stderr_lines = n, "mcp server exited");
         });
         let child = Arc::new(Self {
-            stdin: AsyncMutex::new(stdin),
+            stdin,
             pending,
             next: AtomicU64::new(1),
             last_used: Mutex::new(Instant::now()),
-            _process: process,
+            process,
         });
         let params = json!({
             "protocolVersion": PROTOCOL,
@@ -107,26 +137,22 @@ impl Child {
     ) -> anyhow::Result<Value> {
         *self.last_used.lock().unwrap() = Instant::now();
         let id = self.next.fetch_add(1, Ordering::Relaxed);
+        if !self.alive() {
+            bail!("it exited");
+        }
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
-        let sent = self
-            .send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
-            .await;
-        if let Err(e) = sent {
-            self.pending.lock().unwrap().remove(&id);
-            return Err(e);
-        }
+        let _waiter = Waiter(&self.pending, id);
+        self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
+            .await?;
         let reply = match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(reply)) => reply,
             Ok(Err(_)) => bail!("it exited"),
-            Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
-                bail!("timed out after {}s", timeout.as_secs())
-            }
+            Err(_) => bail!("timed out after {}s", timeout.as_secs()),
         };
         if let Some(err) = reply.get("error") {
             let msg = err["message"].as_str().unwrap_or("error");
-            bail!("{msg}");
+            return Err(RpcError(msg.to_owned()).into());
         }
         Ok(reply.get("result").cloned().unwrap_or(Value::Null))
     }
@@ -141,27 +167,57 @@ impl Child {
     }
 
     async fn send(&self, msg: &Value) -> anyhow::Result<()> {
-        let mut line = serde_json::to_vec(msg)?;
-        line.push(b'\n');
-        let mut stdin = self.stdin.lock().await;
-        stdin.write_all(&line).await.context("it stopped reading")?;
-        stdin.flush().await.context("it stopped reading")
+        write_line(&self.stdin, msg).await
     }
 }
 
-async fn read_replies(stdout: BufReader<tokio::process::ChildStdout>, pending: Pending) {
+/// The server answered with a JSON-RPC error: it is up, the call itself failed.
+#[derive(Debug)]
+pub struct RpcError(pub String);
+
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RpcError {}
+
+async fn write_line(stdin: &AsyncMutex<ChildStdin>, msg: &Value) -> anyhow::Result<()> {
+    let mut line = serde_json::to_vec(msg)?;
+    line.push(b'\n');
+    let mut stdin = stdin.lock().await;
+    stdin.write_all(&line).await.context("it stopped reading")?;
+    stdin.flush().await.context("it stopped reading")
+}
+
+async fn read_replies(
+    stdout: BufReader<tokio::process::ChildStdout>,
+    pending: Pending,
+    stdin: Arc<AsyncMutex<ChildStdin>>,
+) {
     let mut lines = stdout.lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        // Server→client requests and notifications are not supported in phase 1.
+        if msg.get("method").is_some() {
+            // Server→client requests (sampling, roots, ping) are unsupported; say so rather
+            // than leave the server waiting. Notifications need no answer.
+            if let Some(id) = msg.get("id") {
+                let reply = match msg["method"].as_str() {
+                    Some("ping") => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    _ => {
+                        json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "not supported by gw" } })
+                    }
+                };
+                let _ = write_line(&stdin, &reply).await;
+            }
+            continue;
+        }
         let Some(id) = msg.get("id").and_then(Value::as_u64) else {
             continue;
         };
-        if msg.get("method").is_some() {
-            continue;
-        }
         if let Some(tx) = pending.lock().unwrap().remove(&id) {
             let _ = tx.send(msg);
         }

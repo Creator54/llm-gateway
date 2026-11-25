@@ -299,3 +299,48 @@ async fn tool_lists_come_from_the_cache_and_config_edits_apply_live() {
     assert!(b.tool_names().await.is_empty(), "edit applied live");
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+#[tokio::test]
+async fn a_failing_server_does_not_block_calls_to_another() {
+    let d = dir();
+    let (script, counter, config) = (d.join("fake.py"), d.join("starts"), d.join("config.toml"));
+    std::fs::write(&script, FAKE).unwrap();
+    // `slow` hangs before answering initialize; `fake` is fine.
+    let slow = d.join("slow.py");
+    std::fs::write(&slow, "import time\ntime.sleep(30)\n").unwrap();
+    write_config(
+        &config,
+        &script,
+        &counter,
+        "[\"pi\"]",
+        &format!(
+            "[mcp.servers.slow]\ncommand = \"python3\"\nargs = [{:?}]\nagents = [\"pi\"]\n",
+            slow.display().to_string()
+        ),
+    );
+    let cfg = Config {
+        state_dir: d.clone(),
+        ..Config::load(Some(&config)).unwrap()
+    };
+    let token = gw::mcp::tokens::issue(&d, "pi").unwrap();
+    let url = serve(cfg).await;
+    let mut pi = Agent {
+        url,
+        token,
+        session: None,
+    };
+    pi.init().await;
+    let started = std::time::Instant::now();
+    let (_, body) = pi
+        .rpc(
+            "tools/call",
+            json!({ "name": "fake__add", "arguments": { "a": 1, "b": 1 } }),
+        )
+        .await;
+    assert_eq!(body["result"]["content"][0]["text"], "2");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "the slow server was not touched"
+    );
+    std::fs::remove_dir_all(&d).unwrap();
+}

@@ -13,6 +13,8 @@ use std::time::{Duration, Instant, SystemTime};
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const SHARED_IDLE: Duration = Duration::from_secs(600);
 const SESSION_IDLE: Duration = Duration::from_secs(24 * 3600);
+/// A session's own servers (a browser) are stopped sooner than the session is forgotten.
+const SESSION_CHILD_IDLE: Duration = Duration::from_secs(1800);
 const TOOLS_FILE: &str = "mcp-tools.json";
 const VERSIONS: [&str; 2] = ["2025-06-18", "2025-03-26"];
 pub const SESSION_HEADER: &str = "mcp-session-id";
@@ -21,8 +23,9 @@ pub struct McpGateway {
     config_path: PathBuf,
     state_dir: PathBuf,
     inner: Mutex<Inner>,
-    /// Serializes child starts so two first calls do not start the same server twice.
-    starting: tokio::sync::Mutex<()>,
+    /// One lock per server name, so two first calls do not start the same server twice
+    /// and a slow server does not hold up the others.
+    starting: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 #[derive(Default)]
@@ -62,7 +65,7 @@ impl McpGateway {
                 config_mtime,
                 ..Inner::default()
             }),
-            starting: tokio::sync::Mutex::new(()),
+            starting: Mutex::default(),
         }
     }
 
@@ -143,6 +146,11 @@ impl McpGateway {
         inner
             .sessions
             .retain(|_, s| s.last_seen.elapsed() < SESSION_IDLE);
+        for session in inner.sessions.values_mut() {
+            session
+                .children
+                .retain(|_, c| c.alive() && c.idle_for() < SESSION_CHILD_IDLE);
+        }
     }
 
     fn agent(&self, headers: &HeaderMap) -> Option<String> {
@@ -164,14 +172,15 @@ impl McpGateway {
         if now == inner.config_mtime {
             return;
         }
-        inner.config_mtime = now;
         let servers = match crate::config::Config::load(Some(&self.config_path)) {
             Ok(cfg) => cfg.mcp.servers,
             Err(e) => {
+                // Keep the mtime unseen so the next request retries the load.
                 tracing::warn!("mcp config reload failed, keeping the old servers: {e:#}");
                 return;
             }
         };
+        inner.config_mtime = now;
         let old = std::mem::replace(&mut inner.servers, servers);
         let stale: Vec<String> = old
             .iter()
@@ -179,7 +188,7 @@ impl McpGateway {
                 inner
                     .servers
                     .get(*name)
-                    .is_none_or(|n| n.fingerprint() != s.fingerprint())
+                    .is_none_or(|n| n.disabled || n.fingerprint() != s.fingerprint())
             })
             .map(|(name, _)| name.clone())
             .collect();
@@ -255,6 +264,17 @@ impl McpGateway {
         out
     }
 
+    /// Allowed tools from the cache only, for suggestions; never starts anything.
+    fn exposed_cached(&self, agent: &str) -> Vec<Exposed> {
+        let servers = self.inner.lock().unwrap().servers.clone();
+        servers
+            .iter()
+            .filter(|(_, s)| s.allows(agent))
+            .filter_map(|(n, s)| Some(expose(n, s, cached(&self.state_dir, n, &s.fingerprint())?)))
+            .flatten()
+            .collect()
+    }
+
     /// A server's tools: from the cache when its fingerprint matches, else from a started child.
     async fn tools_of(
         &self,
@@ -273,14 +293,34 @@ impl McpGateway {
     }
 
     async fn call(&self, agent: &str, session: &str, name: &str, args: Value) -> Value {
-        let tools = self.exposed(agent, session).await;
+        // Exposed names start with `<server>__` (server names are already safe and short),
+        // so only that server's tools are needed; other servers stay asleep.
+        let owner = self
+            .inner
+            .lock()
+            .unwrap()
+            .servers
+            .iter()
+            .find(|(s, _)| name.starts_with(&format!("{s}__")))
+            .map(|(s, server)| (s.clone(), server.clone()));
+        let tools = match &owner {
+            Some((s, server)) if server.allows(agent) => {
+                match self.tools_of(s, server, session).await {
+                    Ok(tools) => expose(s, server, tools),
+                    Err(e) => {
+                        return tool_error(&format!(
+                            "server {s} is unavailable ({e:#}); try again or use another tool"
+                        ))
+                    }
+                }
+            }
+            _ => Vec::new(),
+        };
         let Some(hit) = tools.iter().find(|t| t.name == name) else {
-            return tool_error(&self.why_missing(agent, name, &tools));
+            let allowed = self.exposed_cached(agent);
+            return tool_error(&self.why_missing(agent, name, &allowed));
         };
-        let server = self.inner.lock().unwrap().servers.get(&hit.server).cloned();
-        let Some(server) = server else {
-            return tool_error(&format!("server {} was removed", hit.server));
-        };
+        let server = owner.expect("hit implies owner").1;
         let reply = async {
             let child = self.child(&hit.server, &server, session).await?;
             let params = json!({ "name": hit.tool, "arguments": args });
@@ -288,6 +328,9 @@ impl McpGateway {
         };
         match reply.await {
             Ok(result) => result,
+            Err(e) if e.is::<super::child::RpcError>() => {
+                tool_error(&format!("{} failed: {e:#}", hit.name))
+            }
             Err(e) => tool_error(&format!(
                 "server {} is unavailable ({e:#}); try again or use another tool",
                 hit.server
@@ -298,7 +341,8 @@ impl McpGateway {
     /// Explain a name the agent cannot call: blocked for it, or unknown with close matches.
     fn why_missing(&self, agent: &str, name: &str, allowed: &[Exposed]) -> String {
         let servers = self.inner.lock().unwrap().servers.clone();
-        for (server_name, server) in &servers {
+        // Only the agent's own servers: naming a tool elsewhere must not confirm it exists.
+        for (server_name, server) in servers.iter().filter(|(_, s)| s.allows(agent)) {
             let Some(tools) = cached(&self.state_dir, server_name, &server.fingerprint()) else {
                 continue;
             };
@@ -332,7 +376,14 @@ impl McpGateway {
         if let Some(c) = self.live(name, server, session) {
             return Ok(c);
         }
-        let _guard = self.starting.lock().await;
+        let lock = Arc::clone(
+            self.starting
+                .lock()
+                .unwrap()
+                .entry(name.to_owned())
+                .or_default(),
+        );
+        let _guard = lock.lock().await;
         if let Some(c) = self.live(name, server, session) {
             return Ok(c);
         }
@@ -340,6 +391,12 @@ impl McpGateway {
         let child = Child::start(name, server).await?;
         tracing::info!(server = %name, ms = started.elapsed().as_millis() as u64, "mcp server started");
         let mut inner = self.inner.lock().unwrap();
+        // A reload while it started may have changed or dropped the server; serve this one
+        // call, but do not keep a process for a config that is gone.
+        let current = inner.servers.get(name).map(Server::fingerprint);
+        if current.as_deref() != Some(server.fingerprint().as_str()) {
+            return Ok(child);
+        }
         if server.per_session {
             if let Some(s) = inner.sessions.get_mut(session) {
                 s.children.insert(name.to_owned(), Arc::clone(&child));
@@ -459,13 +516,17 @@ fn mtime(path: &Path) -> Option<SystemTime> {
 /// Browsers send Origin; only a local page may reach a local MCP endpoint (DNS rebinding).
 fn foreign_origin(headers: &HeaderMap) -> Option<Response> {
     let origin = headers.get(header::ORIGIN)?.to_str().unwrap_or("bad");
-    let host = origin
+    let authority = origin
         .split_once("://")
         .map_or(origin, |(_, rest)| rest)
-        .split(['/', ':'])
+        .split('/')
         .next()
         .unwrap_or_default();
-    match matches!(host, "localhost" | "127.0.0.1" | "[") {
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    match matches!(host, "localhost" | "127.0.0.1" | "::1") {
         true => None,
         false => Some(
             (
@@ -497,4 +558,38 @@ fn json_response(body: Value) -> Response {
         body.to_string(),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn origin(value: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(header::ORIGIN, HeaderValue::from_str(value).unwrap());
+        h
+    }
+
+    #[test]
+    fn only_local_origins_pass() {
+        for ok in [
+            "http://localhost:3000",
+            "http://127.0.0.1",
+            "http://[::1]:8080",
+        ] {
+            assert!(foreign_origin(&origin(ok)).is_none(), "{ok}");
+        }
+        for bad in [
+            "https://evil.example",
+            "http://[2001:db8::1]",
+            "http://127.0.0.1.evil.example",
+            "null",
+        ] {
+            assert!(foreign_origin(&origin(bad)).is_some(), "{bad}");
+        }
+        assert!(
+            foreign_origin(&HeaderMap::new()).is_none(),
+            "non-browser clients send no Origin"
+        );
+    }
 }

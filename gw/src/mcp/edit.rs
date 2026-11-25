@@ -142,7 +142,13 @@ fn write(path: &Path, doc: &DocumentMut) -> anyhow::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(path, text).with_context(|| path.display().to_string())
+    // Rename into place: a running gw reloading mid-write must never see half a file.
+    let tmp = path.with_extension(format!("toml.tmp-{}", std::process::id()));
+    std::fs::write(&tmp, text).with_context(|| tmp.display().to_string())?;
+    if let Ok(meta) = std::fs::metadata(path) {
+        std::fs::set_permissions(&tmp, meta.permissions())?;
+    }
+    std::fs::rename(&tmp, path).with_context(|| path.display().to_string())
 }
 
 #[cfg(test)]
