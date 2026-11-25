@@ -1,5 +1,5 @@
-mod launch;
-mod profiles;
+pub(crate) mod launch;
+pub(crate) mod profiles;
 mod setup;
 
 use anyhow::{ensure, Context, Result};

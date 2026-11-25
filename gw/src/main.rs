@@ -117,6 +117,9 @@ enum Cmd {
     /// Manage local official Antigravity CLI profiles (independent of model routing)
     #[command(name = "agy-cli", alias = "agy", subcommand)]
     Agy(gw::agy::Command),
+    /// Manage isolated official Kiro CLI profiles and ACP sessions
+    #[command(name = "kiro-cli", subcommand)]
+    KiroCli(gw::agy::Command),
     /// Restart the systemd user service
     Restart,
     /// Run the gateway
@@ -274,6 +277,9 @@ fn main() -> anyhow::Result<()> {
     if let Cmd::Agy(command) = cli.cmd {
         return gw::agy::run(command, &gw::connect::home()?);
     }
+    if let Cmd::KiroCli(command) = cli.cmd {
+        return gw::kiro_cli::run(command, &gw::connect::home()?);
+    }
     // Two workers are enough for a proxy and keep per-thread memory low. Override with GW_THREADS.
     let threads = std::env::var("GW_THREADS")
         .ok()
@@ -294,7 +300,9 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         .init();
     let cfg = gw::config::Config::load(cli.config.as_deref())?;
     match cli.cmd {
-        Cmd::Agy(_) => unreachable!("local AGY commands are dispatched before runtime startup"),
+        Cmd::Agy(_) | Cmd::KiroCli(_) => {
+            unreachable!("local AGY commands are dispatched before runtime startup")
+        }
         Cmd::Restart => {
             gw::service::systemctl(&["restart", gw::service::NAME])?;
             gw::ui::ok("restarted gw.service");
@@ -668,6 +676,7 @@ async fn setup(
 ) -> anyhow::Result<()> {
     let home = gw::connect::home()?;
     gw::agy::offer_setup(&home, yes, dry_run)?;
+    gw::kiro_cli::offer_setup(&home, yes, dry_run)?;
     let url = gw::connect::default_url(cfg.listen);
     if !dry_run && gw::service::available() {
         install_service(&cfg, &home, config, yes).await?;

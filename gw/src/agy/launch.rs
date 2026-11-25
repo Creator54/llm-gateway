@@ -18,12 +18,23 @@ pub fn run_profile(registry: Registry, name: &str, args: &[OsString]) -> Result<
     let binary = super::find_binary(&registry.home, registry.data["agy_binary"].as_str())?;
     let target = registry.home.join(".gemini/antigravity-cli");
     profiles::private_dir(&target)?;
+    drop(registry);
+    isolated(&state, &target, &binary, lock, args, &[])
+}
+
+pub(crate) fn isolated(
+    state: &Path,
+    target: &Path,
+    binary: &Path,
+    lock: File,
+    args: &[OsString],
+    env: &[(OsString, OsString)],
+) -> Result<()> {
     let fd = lock.as_raw_fd();
     ensure!(
         unsafe { libc::fcntl(fd, libc::F_SETFD, 0) } == 0,
         "cannot inherit profile lock"
     );
-    drop(registry);
     let mut command = Command::new("unshare");
     command
         .args([
@@ -49,6 +60,25 @@ pub fn run_profile(registry: Registry, name: &str, args: &[OsString]) -> Result<
         .args(args)
         .env_remove("AGY_PROFILE_NAME")
         .env_remove("AGY_PROFILE_LOCK_FD");
+    for key in [
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_PROFILE",
+        "AWS_DEFAULT_PROFILE",
+        "AWS_CONFIG_FILE",
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_ROLE_ARN",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        "KIRO_CHAT_LOG_FILE",
+    ] {
+        if !env.is_empty() {
+            command.env_remove(key);
+        }
+    }
+    command.envs(env.iter().cloned());
     // Preserve the foreground process group for interactive login. The PID namespace
     // and unshare's --kill-child tear down descendants when the supervisor exits.
     unsafe {
@@ -59,6 +89,10 @@ pub fn run_profile(registry: Registry, name: &str, args: &[OsString]) -> Result<
             Ok(())
         });
     }
+    supervise(command, lock, true)
+}
+
+pub(crate) fn supervise(mut command: Command, lock: File, namespace: bool) -> Result<()> {
     static SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
     extern "C" fn forward(signal: i32) {
         SIGNAL.store(signal, std::sync::atomic::Ordering::Relaxed);
@@ -86,7 +120,9 @@ pub fn run_profile(registry: Registry, name: &str, args: &[OsString]) -> Result<
             // Retain cancellation across startup until the namespace child appears.
             // Signal the namespace init (the vendor), not unshare: terminating
             // unshare triggers --kill-child immediately and skips vendor cleanup.
-            let children =
+            let children = if !namespace {
+                child.id().to_string()
+            } else {
                 match fs::read_to_string(format!("/proc/{0}/task/{0}/children", child.id())) {
                     Ok(children) => children,
                     Err(error) => {
@@ -96,7 +132,8 @@ pub fn run_profile(registry: Registry, name: &str, args: &[OsString]) -> Result<
                         return Err(error)
                             .context("cannot find isolated agent for graceful shutdown");
                     }
-                };
+                }
+            };
             if children.trim().is_empty() {
                 // No namespace init exists yet: abort the launcher rather than
                 // allowing an agent to start after cancellation.
@@ -255,12 +292,16 @@ impl Drop for Scratch {
 }
 
 pub fn probe(binary: &Path) -> Result<()> {
+    probe_args(binary, &["acp", "--stdio"])
+}
+
+pub(crate) fn probe_args(binary: &Path, args: &[&str]) -> Result<()> {
     namespace_check()?;
     let scratch = Scratch::new()?;
     let mut cmd = Command::new("unshare");
     cmd.args(["--user", "--map-root-user", "--net", "--"])
         .arg(binary)
-        .args(["acp", "--stdio"])
+        .args(args)
         .env_clear()
         .env("HOME", &scratch.0)
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())

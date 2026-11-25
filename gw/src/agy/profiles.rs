@@ -5,7 +5,25 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
+#[derive(Clone, Copy)]
+pub(crate) struct Layout {
+    pub registry: &'static str,
+    pub state: &'static str,
+    pub binary_key: &'static str,
+}
+pub(crate) const AGY: Layout = Layout {
+    registry: "agy-profiles",
+    state: "antigravity-cli",
+    binary_key: "agy_binary",
+};
+pub(crate) const KIRO: Layout = Layout {
+    registry: "kiro-cli-profiles",
+    state: "home",
+    binary_key: "kiro_binary",
+};
+
 pub struct Registry {
+    layout: Layout,
     pub home: PathBuf,
     pub dir: PathBuf,
     pub data: Value,
@@ -156,7 +174,16 @@ impl Registry {
         initialize: bool,
         binary: Option<&str>,
     ) -> Result<Self> {
-        let dir = home.join(".config/agy-profiles");
+        Self::open_layout(home, write, initialize, binary, AGY)
+    }
+    pub(crate) fn open_layout(
+        home: &Path,
+        write: bool,
+        initialize: bool,
+        binary: Option<&str>,
+        layout: Layout,
+    ) -> Result<Self> {
+        let dir = home.join(".config").join(layout.registry);
         safe(&dir)?;
         if write {
             private_dir(&dir)?;
@@ -172,15 +199,16 @@ impl Registry {
             read_json(&path)?
         } else {
             ensure!(initialize, "AGY setup missing; run gw agy-cli setup");
-            json!({"version":1, "agy_binary": super::find_binary(home, binary)?,
-                "state_root": home.join(".local/share/agy-profiles/active"),
-                "removed_root": home.join(".local/share/agy-profiles/removed"),
+            json!({"version":1, (layout.binary_key): if layout.registry == AGY.registry {super::find_binary(home, binary)?} else {crate::kiro_cli::find_binary(home, binary)?},
+                "state_root": home.join(".local/share").join(layout.registry).join("active"),
+                "removed_root": home.join(".local/share").join(layout.registry).join("removed"),
                 "shared_config": dir.join("shared"), "profiles":{}, "removed":{}})
         };
         if let Some(map) = data.as_object_mut() {
             map.entry("removed").or_insert_with(|| json!({}));
         }
         let reg = Self {
+            layout,
             home: home.to_owned(),
             dir,
             data,
@@ -207,7 +235,7 @@ impl Registry {
             "unsupported or malformed AGY registry"
         );
         ensure!(
-            self.data["agy_binary"].is_string(),
+            self.data[self.layout.binary_key].is_string(),
             "missing AGY executable"
         );
         let a = self.root("state_root")?;
@@ -234,7 +262,7 @@ impl Registry {
                 meta.is_object() && meta.get("enabled").is_none_or(Value::is_boolean),
                 "invalid profile metadata"
             );
-            safe(&a.join(n).join("antigravity-cli"))?;
+            safe(&a.join(n).join(self.layout.state))?;
         }
         for (n, snapshots) in self.data["removed"].as_object().unwrap() {
             name(n)?;
@@ -264,7 +292,7 @@ impl Registry {
             !enabled || m["enabled"].as_bool().unwrap_or(true),
             "AGY profile is disabled"
         );
-        let state = self.root("state_root")?.join(n).join("antigravity-cli");
+        let state = self.root("state_root")?.join(n).join(self.layout.state);
         safe(&state)?;
         Ok(state)
     }
@@ -349,7 +377,7 @@ impl Registry {
                 .context("no archived profile")?;
             (
                 PathBuf::from(snap["path"].as_str().context("invalid snapshot")?),
-                self.root("state_root")?.join(n).join("antigravity-cli"),
+                self.root("state_root")?.join(n).join(self.layout.state),
             )
         } else {
             (

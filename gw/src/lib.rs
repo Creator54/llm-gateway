@@ -26,3 +26,5 @@ pub mod tokens;
 pub mod translate;
 pub mod ui;
 pub mod usage;
+
+pub mod kiro_cli;
