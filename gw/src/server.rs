@@ -93,7 +93,8 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
         .route("/v1/messages/count_tokens", any(count_tokens))
         .route("/v1/models", any(list_models))
         .fallback(any(forward))
-        .with_state(Arc::clone(&state));
+        .with_state(Arc::clone(&state))
+        .merge(mcp_routes(&cfg));
     tracing::info!(addr = %listener.local_addr()?, "gw listening");
     serve_until(listener, app, shutdown(), SHUTDOWN_GRACE).await?;
     // Flush buffered usage rows; a stream cut off by the grace window keeps a handle.
@@ -111,6 +112,47 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
         Err(_) => tracing::warn!("usage journal not flushed; a request task outlived shutdown"),
     }
     Ok(())
+}
+
+/// `/mcp`, with its own state: agents authenticate with per-agent MCP tokens, not the gw key.
+fn mcp_routes(cfg: &Config) -> Router {
+    let config = cfg.source.clone().unwrap_or_else(|| Config::path(None));
+    let mcp = Arc::new(crate::mcp::gateway::McpGateway::new(
+        config,
+        cfg.state_dir.clone(),
+        cfg.mcp.servers.clone(),
+    ));
+    let sweeper = Arc::downgrade(&mcp);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            match sweeper.upgrade() {
+                Some(mcp) => mcp.sweep(),
+                None => return,
+            }
+        }
+    });
+    let max = cfg.max_body_bytes;
+    Router::new()
+        .route(
+            "/mcp",
+            axum::routing::post(
+                move |State(mcp): State<Arc<crate::mcp::gateway::McpGateway>>, req: Request| async move {
+                    let (parts, body) = req.into_parts();
+                    match axum::body::to_bytes(body, max).await {
+                        Ok(bytes) => mcp.post(&parts.headers, &bytes).await,
+                        Err(_) => StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+                    }
+                },
+            )
+            .delete(
+                |State(mcp): State<Arc<crate::mcp::gateway::McpGateway>>, headers: HeaderMap| async move {
+                    mcp.delete(&headers)
+                },
+            )
+            .get(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+        )
+        .with_state(mcp)
 }
 
 fn guard(cfg: &Config) -> anyhow::Result<()> {

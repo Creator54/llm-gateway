@@ -52,6 +52,67 @@ enum ComboCmd {
 }
 
 #[derive(Subcommand)]
+enum McpCmd {
+    /// Show the MCP servers gw runs, who may use them, and cached tool counts
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add a stdio MCP server: `gw mcp add web --agents pi -- npx -y some-mcp`
+    Add {
+        name: String,
+        /// Agents allowed to use it, comma separated, or `*`; none means nobody yet
+        #[arg(long, value_delimiter = ',')]
+        agents: Vec<String>,
+        /// Environment variable to forward from gw (repeat); the value is never stored
+        #[arg(long = "env")]
+        env: Vec<String>,
+        /// Run one process per agent session (servers that keep state, like a browser)
+        #[arg(long)]
+        per_session: bool,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Remove a server
+    Rm { name: String },
+    /// Turn a server back on
+    Enable { name: String },
+    /// Hide a server from every agent, keeping its settings
+    Disable { name: String },
+    /// Let an agent use servers
+    Allow {
+        agent: String,
+        #[arg(required = true)]
+        servers: Vec<String>,
+    },
+    /// Stop an agent from using servers
+    Deny {
+        agent: String,
+        #[arg(required = true)]
+        servers: Vec<String>,
+    },
+    /// Manage the per-agent tokens agents use to reach /mcp
+    #[command(subcommand)]
+    Token(TokenCmd),
+    /// Start a server, list its tools, report the startup time, then stop it
+    Test { name: String },
+    /// Forget cached tool lists (one server, or all)
+    Refresh { name: Option<String> },
+}
+
+#[derive(Subcommand)]
+enum TokenCmd {
+    /// Create (or replace) an agent's token and print it once
+    Add { agent: String },
+    /// Replace an agent's token; the old one stops working
+    Rotate { agent: String },
+    /// Delete an agent's token
+    Rm { agent: String },
+    /// Agents that have a token
+    List,
+}
+
+#[derive(Subcommand)]
 enum Cmd {
     /// Restart the systemd user service
     Restart,
@@ -103,6 +164,9 @@ enum Cmd {
     /// Show, create, change or delete combos (named fallback chains of provider models)
     #[command(subcommand)]
     Combo(ComboCmd),
+    /// Share MCP servers with agents through gw's /mcp endpoint
+    #[command(subcommand)]
+    Mcp(McpCmd),
     /// List the models the running gateway serves
     Models {
         /// Ask the providers for their live model lists first
@@ -262,6 +326,7 @@ async fn run() -> anyhow::Result<()> {
             json,
         } => status(&cfg, &since, refresh, emails, json).await,
         Cmd::Combo(cmd) => combo_cmd(&cfg, cli.config.as_deref(), cmd).await,
+        Cmd::Mcp(cmd) => mcp_cmd(&cfg, cli.config.as_deref(), cmd).await,
         Cmd::Models {
             refresh,
             accounts,
@@ -909,6 +974,183 @@ async fn status(
 }
 
 /// `gw combo list|set|rm`. Edits apply when the gateway next starts.
+async fn mcp_cmd(
+    cfg: &gw::config::Config,
+    config: Option<&Path>,
+    cmd: McpCmd,
+) -> anyhow::Result<()> {
+    use gw::mcp::{edit, gateway, tokens};
+    let path = gw::config::Config::path(config);
+    let state = &cfg.state_dir;
+    let applied = "applies to /mcp on the next request";
+    match cmd {
+        McpCmd::List { json } => {
+            let counts = gateway::cached_counts(state);
+            let servers = &cfg.mcp.servers;
+            if json {
+                let rows: Vec<serde_json::Value> = servers
+                    .iter()
+                    .map(|(name, s)| {
+                        serde_json::json!({
+                            "name": name,
+                            "command": s.command,
+                            "args": s.args,
+                            "agents": s.agents,
+                            "deny_tools": s.deny_tools,
+                            "per_session": s.per_session,
+                            "disabled": s.disabled,
+                            "cached_tools": counts.get(name),
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+                return Ok(());
+            }
+            if servers.is_empty() {
+                println!("no MCP servers; add one with `gw mcp add <name> --agents pi -- <command> [args...]`");
+                return Ok(());
+            }
+            let rows: Vec<[String; 5]> = servers
+                .iter()
+                .map(|(name, s)| {
+                    let agents = match (s.disabled, s.agents.is_empty()) {
+                        (true, _) => "disabled".to_owned(),
+                        (_, true) => "nobody".to_owned(),
+                        _ => s.agents.join(","),
+                    };
+                    let tools = counts.get(name).map_or("-".to_owned(), |n| n.to_string());
+                    let mode = if s.per_session {
+                        "per-session"
+                    } else {
+                        "shared"
+                    };
+                    let command = std::iter::once(&s.command)
+                        .chain(&s.args)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    [name.clone(), agents, tools, mode.to_owned(), command]
+                })
+                .collect();
+            let refs: Vec<[&str; 5]> = rows
+                .iter()
+                .map(|r| [&*r[0], &*r[1], &*r[2], &*r[3], &*r[4]])
+                .collect();
+            let refs: Vec<&[&str]> = refs.iter().map(|r| &r[..]).collect();
+            gw::ui::table(&["server", "agents", "tools", "mode", "command"], &refs);
+            let tokens = tokens::load(state)?;
+            if tokens.is_empty() {
+                gw::ui::hint("no agent has an MCP token yet: `gw mcp token add pi`");
+            }
+            Ok(())
+        }
+        McpCmd::Add {
+            name,
+            agents,
+            env,
+            per_session,
+            command,
+        } => {
+            let (program, args) = command.split_first().expect("required by clap");
+            edit::add(
+                &path,
+                &name,
+                &edit::NewServer {
+                    command: program,
+                    args,
+                    env: &env,
+                    agents: &agents,
+                    per_session,
+                },
+            )?;
+            gw::ui::ok(&format!("added mcp server {name}; {applied}"));
+            if agents.is_empty() {
+                gw::ui::hint(&format!(
+                    "no agent can use it yet: `gw mcp allow pi {name}`"
+                ));
+            }
+            Ok(())
+        }
+        McpCmd::Rm { name } => {
+            edit::remove(&path, &name)?;
+            gateway::forget(state, Some(&name));
+            gw::ui::ok(&format!("removed mcp server {name}; {applied}"));
+            Ok(())
+        }
+        McpCmd::Enable { name } => {
+            edit::set_disabled(&path, &name, false)?;
+            gw::ui::ok(&format!("enabled {name}; {applied}"));
+            Ok(())
+        }
+        McpCmd::Disable { name } => {
+            edit::set_disabled(&path, &name, true)?;
+            gw::ui::ok(&format!("disabled {name}; {applied}"));
+            Ok(())
+        }
+        McpCmd::Allow { agent, servers } => {
+            edit::access(&path, &agent, &servers, true)?;
+            gw::ui::ok(&format!(
+                "{agent} may use {}; {applied}",
+                servers.join(", ")
+            ));
+            Ok(())
+        }
+        McpCmd::Deny { agent, servers } => {
+            edit::access(&path, &agent, &servers, false)?;
+            gw::ui::ok(&format!(
+                "{agent} may no longer use {}; {applied}",
+                servers.join(", ")
+            ));
+            Ok(())
+        }
+        McpCmd::Token(TokenCmd::Add { agent }) | McpCmd::Token(TokenCmd::Rotate { agent }) => {
+            let token = tokens::issue(state, &agent)?;
+            // Printed once by design; only its hash is stored.
+            println!("{token}");
+            gw::ui::hint(&format!(
+                "send it as `Authorization: Bearer <token>` to /mcp; it identifies {agent}"
+            ));
+            Ok(())
+        }
+        McpCmd::Token(TokenCmd::Rm { agent }) => {
+            tokens::revoke(state, &agent)?;
+            gw::ui::ok(&format!("deleted {agent}'s MCP token"));
+            Ok(())
+        }
+        McpCmd::Token(TokenCmd::List) => {
+            for agent in tokens::load(state)?.keys() {
+                println!("{agent}");
+            }
+            Ok(())
+        }
+        McpCmd::Test { name } => {
+            let server = cfg
+                .mcp
+                .servers
+                .get(&name)
+                .ok_or_else(|| anyhow::anyhow!("no mcp server named `{name}`"))?;
+            let started = std::time::Instant::now();
+            let child = gw::mcp::child::Child::start(&name, server).await?;
+            let ready = started.elapsed();
+            let tools = child.tools().await?;
+            gateway::store(state, &name, &server.fingerprint(), &tools);
+            gw::ui::ok(&format!(
+                "{name}: {} tools, started in {} ms",
+                tools.len(),
+                ready.as_millis()
+            ));
+            Ok(())
+        }
+        McpCmd::Refresh { name } => {
+            let n = gateway::forget(state, name.as_deref());
+            gw::ui::ok(&format!(
+                "forgot {n} cached tool list(s); the next tools/list refetches"
+            ));
+            Ok(())
+        }
+    }
+}
+
 async fn combo_cmd(
     cfg: &gw::config::Config,
     config: Option<&Path>,

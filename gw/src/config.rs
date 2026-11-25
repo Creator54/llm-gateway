@@ -1,4 +1,4 @@
-use crate::{cache, combo::Combo, tidy};
+use crate::{cache, combo::Combo, mcp, tidy};
 /// Serde default that keeps a switch on unless the config says otherwise.
 fn yes() -> bool {
     true
@@ -38,6 +38,11 @@ pub struct Config {
     /// Serve `GET /metrics` on the same port; still behind the gateway key.
     #[serde(default = "yes")]
     pub metrics: bool,
+    /// MCP servers gw runs and shares with agents through `/mcp`.
+    pub mcp: mcp::Mcp,
+    /// The file this was loaded from, so `/mcp` can pick up `gw mcp` edits.
+    #[serde(skip)]
+    pub source: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -55,6 +60,8 @@ impl Default for Config {
             profile: Profile::Default,
             metrics: true,
             transforms: Transforms::default(),
+            mcp: mcp::Mcp::default(),
+            source: None,
         }
     }
 }
@@ -96,7 +103,10 @@ impl Config {
         let explicit = Self::explicit_path(path);
         let file = Self::path(path);
         match std::fs::read_to_string(&file) {
-            Ok(text) => Ok(toml::from_str(&text)?),
+            Ok(text) => Ok(Self {
+                source: Some(file),
+                ..toml::from_str(&text)?
+            }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && explicit.is_none() => {
                 Ok(Self::default())
             }

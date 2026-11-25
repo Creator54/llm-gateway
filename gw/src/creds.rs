@@ -549,7 +549,7 @@ fn create_private_dir(dir: &Path) -> io::Result<()> {
 }
 
 /// Write `bytes` to `path` via a temp file in the same directory, fsync, then rename.
-fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     create_private_dir(dir)?;
     let name = path.file_name().unwrap_or_default().to_string_lossy();

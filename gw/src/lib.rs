@@ -7,6 +7,7 @@ pub mod creds;
 pub mod discover;
 pub mod journal;
 pub mod login;
+pub mod mcp;
 pub mod metrics;
 pub mod models;
 pub mod pool;
