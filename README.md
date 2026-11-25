@@ -98,6 +98,35 @@ reconcile the existing state before removing that record. Never delete profile s
 to clear this guard. Original `agy-profile` remains usable after normal operations;
 new profiles do not automatically get `agyN` shell aliases.
 
+## Official Kiro CLI profiles (Linux)
+
+```sh
+gw kiro-cli setup                     # discover installed official CLI
+gw kiro-cli setup --binary /path/to/kiro-cli
+gw kiro-cli add work                  # fresh isolated HOME/XDG state
+gw kiro-cli run work -- login         # official login, explicitly requested
+gw kiro-cli acp work                  # official `kiro-cli acp`, protocol-only stdio
+gw kiro-cli launcher work --json      # command + argv for an ACP client
+gw kiro-cli doctor --acp              # bounded offline initialize probe
+```
+
+Uses `~/.config/kiro-cli-profiles/profiles.json`, separate from the direct `kiro`
+provider and its accounts. List/status, enable/disable, sync, archive/restore and
+explicit executable replacement follow the AGY CLI commands. Existing Kiro login,
+configuration and gateway credentials are not imported. Install the official CLI
+following <https://kiro.dev/docs/cli/installation/>; `gw kiro-cli install` only
+prints guidance and does not execute an installer. Interactive `gw setup` offers
+Kiro profile setup; unattended setup does not enable it.
+
+Each profile has its own HOME/XDG paths, telemetry disabled and automatic agent
+configuration upgrades disabled. Inherited AWS credential selectors are removed;
+profiles must sign in independently. No engine/model or trust-tools flags are forced:
+V2/V3 behavior remains the installed CLI's responsibility. This is state separation,
+not a workspace security sandbox. Native Kiro logs may still contain session data.
+The offline probe may fail when that CLI release requires authentication or network;
+it never signs in or sends prompts. Real harness registration and authenticated ACP
+sessions are not verified by local profile tests.
+
 ## Models and routing
 
 | Model string | Meaning |
