@@ -52,6 +52,52 @@ gw disconnect codex
 `generativelanguage.googleapis.com/v1beta` (`gemini-api/gemini-2.0-flash`).
 `gw models --refresh` lists the models a key can use.
 
+## Official Antigravity CLI profiles: agy-cli (Linux)
+
+```sh
+gw agy-cli install                 # optional official installer; attended confirmation required
+gw agy-cli setup                   # reuses the existing agy-profile v1 registry
+# Explicitly recover after moving/replacing the executable:
+# gw agy-cli setup --binary /absolute/path/to/agy
+gw agy-cli list
+gw agy-cli add agy6                # fresh profile; no account credentials copied
+gw agy-cli run agy6                # sign in using the official CLI
+gw agy-cli doctor --acp            # disposable, network-disabled ACP initialize check
+gw agy-cli launcher agy6 --json     # absolute command + argv for an ACP-capable client
+gw agy-cli acp agy6                # protocol-only stdio launcher
+```
+
+`gw agy-cli` is the official CLI/ACP integration; `gw agy` remains a compatibility
+alias. The existing direct `antigravity` provider and its gateway accounts are
+separate and unchanged; matching profile labels do not link their credentials.
+
+`gw setup` offers this separately on an interactive terminal; `--yes`, `--dry-run`
+and unattended setup never install or enable AGY. Profiles stay in
+`~/.config/agy-profiles/profiles.json`, not gateway provider credentials; `--config`
+and `GW_CONFIG` do not relocate them. Existing custom profile roots are preserved. `sync` never changes the recorded
+executable; use `setup --binary PATH` to explicitly select a replacement.
+`enable`, `disable`, `sync`, `status`, `remove` and `restore` manage the same registry;
+removal archives state without purging it. No legacy alias links are changed.
+
+The launcher requires Linux user/mount/PID namespaces and `unshare`. One explicitly
+selected profile runs at a time per account; busy profiles fail without fallback.
+Telemetry is disabled with `GEMINI_TELEMETRY_ENABLED=false`; inherited telemetry
+output settings are removed, without modifying existing profile files. Profile
+isolation is not a workspace security sandbox: the ACP client owns tool approvals.
+
+Register the JSON command/argv manually in a client that supports external ACP
+agents; existing `gw connect` model settings are unrelated. Real harness registration,
+login and inference are not verified by `doctor`. This does not expose AGY as an HTTP
+model, rotate accounts, or guarantee account standing. The legacy Antigravity model
+provider is unchanged.
+
+Use only one manager during mutations. An interrupted archive/restore retains a
+private `.gw-recovery.json` beside the registry and blocks further launches/edits:
+stop both managers, compare the journal source/target with `profiles.json`, and
+reconcile the existing state before removing that record. Never delete profile state
+to clear this guard. Original `agy-profile` remains usable after normal operations;
+new profiles do not automatically get `agyN` shell aliases.
+
 ## Models and routing
 
 | Model string | Meaning |

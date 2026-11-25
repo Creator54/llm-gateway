@@ -114,6 +114,9 @@ enum TokenCmd {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Manage local official Antigravity CLI profiles (independent of model routing)
+    #[command(name = "agy-cli", alias = "agy", subcommand)]
+    Agy(gw::agy::Command),
     /// Restart the systemd user service
     Restart,
     /// Run the gateway
@@ -267,6 +270,10 @@ fn main() -> anyhow::Result<()> {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
+    let cli = Cli::parse();
+    if let Cmd::Agy(command) = cli.cmd {
+        return gw::agy::run(command, &gw::connect::home()?);
+    }
     // Two workers are enough for a proxy and keep per-thread memory low. Override with GW_THREADS.
     let threads = std::env::var("GW_THREADS")
         .ok()
@@ -276,18 +283,18 @@ fn main() -> anyhow::Result<()> {
         .worker_threads(threads)
         .enable_all()
         .build()?
-        .block_on(run())
+        .block_on(run(cli))
 }
 
-async fn run() -> anyhow::Result<()> {
+async fn run(cli: Cli) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
-    let cli = Cli::parse();
     let cfg = gw::config::Config::load(cli.config.as_deref())?;
     match cli.cmd {
+        Cmd::Agy(_) => unreachable!("local AGY commands are dispatched before runtime startup"),
         Cmd::Restart => {
             gw::service::systemctl(&["restart", gw::service::NAME])?;
             gw::ui::ok("restarted gw.service");
@@ -660,6 +667,7 @@ async fn setup(
     dry_run: bool,
 ) -> anyhow::Result<()> {
     let home = gw::connect::home()?;
+    gw::agy::offer_setup(&home, yes, dry_run)?;
     let url = gw::connect::default_url(cfg.listen);
     if !dry_run && gw::service::available() {
         install_service(&cfg, &home, config, yes).await?;

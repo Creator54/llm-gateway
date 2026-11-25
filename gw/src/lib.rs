@@ -1,3 +1,4 @@
+pub mod agy;
 pub mod cache;
 pub mod combo;
 pub mod combo_edit;
