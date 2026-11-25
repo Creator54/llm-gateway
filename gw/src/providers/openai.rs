@@ -187,7 +187,7 @@ fn unsupported(inbound: Inbound) -> Failure {
         Inbound::Messages => crate::translate::Inbound::Messages,
         Inbound::Responses => crate::translate::Inbound::Responses,
     };
-    let error = Error::bad_request("unsupported protocol for openai yet");
+    let error = Error::bad_request("openai serves /v1/chat/completions and /v1/responses only; for /v1/messages pick another provider's model (see `gw models`)");
     let body = serde_json::to_vec(&error.to_body(inbound)).unwrap_or_default();
     Failure::Fatal {
         status: StatusCode::BAD_REQUEST,
@@ -1350,7 +1350,7 @@ mod tests {
                 Failure::Fatal { status, body } => {
                     assert_eq!(status, StatusCode::BAD_REQUEST);
                     assert!(String::from_utf8_lossy(&body)
-                        .contains("unsupported protocol for openai yet"));
+                        .contains("for /v1/messages pick another provider"));
                 }
                 other => panic!("unexpected {other:?}"),
             }

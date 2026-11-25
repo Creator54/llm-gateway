@@ -1091,6 +1091,9 @@ fn rewrite_body(bytes: &Bytes, renames: &HashMap<String, String>) -> Bytes {
 /// Upstream status to the contract's failure; the body decides nothing but quota.
 fn failure(status: StatusCode, headers: &HeaderMap, body: &Bytes) -> Failure {
     match status.as_u16() {
+        403 if quota_in_body(body) => Failure::Quota {
+            reset_after: quota_reset(headers),
+        },
         401 | 403 => Failure::Auth,
         code if (code == 400 || code == 429)
             && (quota_rejected(headers) || quota_in_body(body)) =>
@@ -1122,6 +1125,7 @@ fn quota_in_body(body: &Bytes) -> bool {
         "account quota exceeded",
         "monthly quota exceeded",
         "daily quota exceeded",
+        "draw from your extra usage",
     ]
     .iter()
     .any(|cue| text.contains(cue))
@@ -2079,6 +2083,32 @@ mod tests {
                 status,
                 headers: Vec::new(),
                 body: br#"{"type":"error","error":{"type":"invalid_request_error","message":"You have reached your usage limit"}}"#.to_vec(),
+            })
+            .await;
+            let adapter = Anthropic::new(
+                reqwest::Client::new(),
+                Some(base),
+                crate::cache::Options::default(),
+            );
+            let failure = failure_of(
+                &adapter,
+                &messages_request(json!({ "model": "m", "max_tokens": 1, "messages": [] })),
+                &key_account(),
+            )
+            .await;
+            assert_eq!(failure, Failure::Quota { reset_after: None }, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn extra_usage_wording_is_a_quota_failure() {
+        // Subscription accounts used from third-party clients draw on extra usage once the
+        // plan is spent; the account is out until it resets, so failover must move on.
+        for status in [400, 403, 429] {
+            let (base, _seen) = spawn(Fake {
+                status,
+                headers: Vec::new(),
+                body: br#"{"type":"error","error":{"type":"invalid_request_error","message":"Third-party apps now draw from your extra usage, not your plan limits. Add more at claude.ai/settings/usage."}}"#.to_vec(),
             })
             .await;
             let adapter = Anthropic::new(

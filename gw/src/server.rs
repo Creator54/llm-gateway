@@ -464,7 +464,7 @@ async fn count_tokens(State(st): State<Arc<Gateway>>, req: Request) -> Response 
         Err(response) => return response,
     };
     let count = tokens::estimate(&plan.body);
-    let info = RequestInfo::of(&plan.body, st.default_provider.as_deref());
+    let info = st.info(&plan.body);
     let mut response = Response::new(Body::from(tokens::response(count)));
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -599,6 +599,71 @@ impl Gateway {
         Bytes::from(serde_json::to_vec(&body).unwrap_or_else(|_| rendered.to_vec()))
     }
 
+    /// What the client asked for, with a bare model id resolved to a provider.
+    fn info(&self, body: &[u8]) -> RequestInfo {
+        let mut info = RequestInfo::of(body);
+        if info.provider.is_empty() && !info.model.is_empty() {
+            if let Some((provider, model)) = self.resolve_bare(&info.model) {
+                info.provider = provider;
+                info.model = model;
+                info.account = "auto".to_owned();
+            }
+        }
+        info
+    }
+
+    /// A bare id goes to the provider that lists it (the default provider first, then name
+    /// order); a family alias like `haiku` to the newest listed `claude-haiku-*`. Anything
+    /// unlisted keeps the old rule: the default provider, when it has an adapter.
+    fn resolve_bare(&self, asked: &str) -> Option<(String, String)> {
+        let listed = self.listed();
+        let default = self.default_provider.as_deref();
+        let owners = || {
+            let preferred = listed
+                .iter()
+                .filter(move |(p, _)| Some(p.as_str()) == default);
+            preferred.chain(
+                listed
+                    .iter()
+                    .filter(move |(p, _)| Some(p.as_str()) != default),
+            )
+        };
+        let usable = |p: &str| self.adapters.contains_key(p);
+        if let Some((provider, _)) =
+            owners().find(|(p, ids)| usable(p) && ids.iter().any(|m| m == asked))
+        {
+            return Some((provider.clone(), asked.to_owned()));
+        }
+        if !asked.contains(['-', '.', '/']) {
+            let prefix = format!("claude-{asked}-");
+            let now = Instant::now();
+            let pool = self.lock_pool();
+            // An alias asks for "a haiku", not a provider: skip ones that cannot serve now.
+            let ready = |p: &str| usable(p) && pool.blocked(p, false, now).is_none();
+            let newest = owners()
+                .filter(|(p, _)| ready(p))
+                .flat_map(|(p, ids)| ids.iter().map(move |m| (p, m)))
+                .filter(|(_, m)| m.starts_with(&prefix) && !is_dated(m))
+                .max_by(|a, b| version_key(a.1).cmp(&version_key(b.1)));
+            if let Some((provider, model)) = newest {
+                return Some((provider.clone(), model.clone()));
+            }
+        }
+        let provider = default.map(providers::canonical)?;
+        providers::is_provider(provider).then(|| (provider.to_owned(), asked.to_owned()))
+    }
+
+    /// Provider id → model ids it lists: live discovery first, `[models]` for the rest.
+    fn listed(&self) -> BTreeMap<String, Vec<String>> {
+        let mut listed = crate::discover::load(&self.state_dir);
+        for (provider, ids) in &self.models {
+            listed
+                .entry(provider.clone())
+                .or_insert_with(|| ids.clone());
+        }
+        listed
+    }
+
     /// Models this gateway can route, or empty when the config names none.
     fn model_list(&self) -> Vec<models::Entry> {
         // Live lists from `gw models --refresh` come first; `[models]` fills in providers
@@ -673,7 +738,7 @@ impl Gateway {
     async fn send(&self, plan: Plan) -> Response {
         let started = Instant::now();
         let Some(base) = self.fallback.as_deref() else {
-            let info = RequestInfo::of(&plan.body, self.default_provider.as_deref());
+            let info = self.info(&plan.body);
             return if info.model.is_empty() {
                 json_error(StatusCode::BAD_GATEWAY, "no upstream configured")
             } else {
@@ -720,7 +785,7 @@ impl Gateway {
             Err(e) => {
                 tracing::warn!(url = %url, error = %e, "upstream request failed");
                 let status = StatusCode::BAD_GATEWAY;
-                let info = RequestInfo::of(&plan.body, self.default_provider.as_deref());
+                let info = self.info(&plan.body);
                 self.finish(
                     &plan.path_and_query,
                     &info,
@@ -748,7 +813,7 @@ impl Gateway {
             _ => return None,
         };
         let shape = wire(inbound);
-        let info = RequestInfo::of(&plan.body, self.default_provider.as_deref());
+        let info = self.info(&plan.body);
         let Some(route) = self.route(&info) else {
             // Unknown combos must not fall through to plain forwarding.
             return (info.provider == "combo").then(|| {
@@ -1326,7 +1391,7 @@ impl Gateway {
         target: &combo::Target,
     ) -> Response {
         let status = StatusCode::from_u16(reply.status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-        let mut info = RequestInfo::of(&plan.body, self.default_provider.as_deref());
+        let mut info = self.info(&plan.body);
         // Label the counters with the account that actually served this request.
         info.account = account.to_owned();
         // A combo request counts under the provider model that really answered it.
@@ -1375,7 +1440,7 @@ impl Gateway {
     fn reply(&self, upstream: reqwest::Response, plan: Plan, started: Instant) -> Response {
         let status =
             StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-        let info = RequestInfo::of(&plan.body, self.default_provider.as_deref());
+        let info = self.info(&plan.body);
         let sse = is_event_stream(upstream.headers());
         let buffered = upstream
             .headers()
@@ -1558,8 +1623,8 @@ struct RequestInfo {
 }
 
 impl RequestInfo {
-    /// Read what the client asked for. `default_provider` owns bare model ids.
-    fn of(body: &[u8], default_provider: Option<&str>) -> Self {
+    /// Read what the client asked for; a bare model id is left with no provider.
+    fn of(body: &[u8]) -> Self {
         let value = serde_json::from_slice::<Value>(body).unwrap_or(Value::Null);
         let asked = value
             .pointer("/model")
@@ -1584,13 +1649,7 @@ impl RequestInfo {
             Some(route::Target::Auto(profile)) => {
                 ("auto".to_owned(), asked, profile.unwrap_or_default())
             }
-            // A bare model id belongs to the configured default provider, when it has an adapter.
-            None => match default_provider.map(providers::canonical) {
-                Some(provider) if !asked.is_empty() && providers::is_provider(provider) => {
-                    (provider.to_owned(), asked, "auto".to_owned())
-                }
-                _ => (String::new(), asked, String::new()),
-            },
+            None => (String::new(), asked, String::new()),
         };
         Self {
             session: session_of(&value),
@@ -1846,6 +1905,22 @@ fn absorb(tokens: &mut usage::Tokens, payload: &str) {
         tokens.merge(seen);
     }
 }
+/// A snapshot id like `claude-haiku-4-5-20251001`; aliases skip them for the plain name.
+fn is_dated(model: &str) -> bool {
+    model
+        .rsplit('-')
+        .next()
+        .is_some_and(|tail| tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Numeric parts of a model id in order, so `5-5` sorts above `4-6` and `4.5`.
+fn version_key(model: &str) -> Vec<u32> {
+    model
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|part| part.parse().ok())
+        .collect()
+}
+
 fn json_error(status: StatusCode, message: &str) -> Response {
     (
         status,
@@ -2254,7 +2329,7 @@ mod tests {
     fn routed(cfg: &Config, model: &str) -> (RequestInfo, Vec<String>) {
         let st = Gateway::new(cfg).expect("gateway");
         let body = json!({ "model": model }).to_string();
-        let info = RequestInfo::of(body.as_bytes(), st.default_provider.as_deref());
+        let info = st.info(body.as_bytes());
         let route = st.route(&info).expect("routed");
         let targets = route
             .targets
@@ -2314,6 +2389,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bare_model_routes_to_the_provider_that_lists_it() {
+        let cfg = Config {
+            models: [
+                ("openai".to_owned(), vec!["gpt-6-luna".to_owned()]),
+                ("kiro".to_owned(), vec!["claude-haiku-4.5".to_owned()]),
+            ]
+            .into(),
+            ..default_config()
+        };
+        let (info, targets) = routed(&cfg, "claude-haiku-4.5");
+        assert_eq!(info.provider, "kiro");
+        assert_eq!(targets, ["kiro/claude-haiku-4.5"]);
+        // A listed default-provider model still goes to the default provider.
+        let (_, targets) = routed(&cfg, "gpt-6-luna");
+        assert_eq!(targets, ["openai/gpt-6-luna"]);
+    }
+
+    #[tokio::test]
+    async fn bare_model_listed_twice_prefers_the_default_provider() {
+        let cfg = Config {
+            models: [
+                ("anthropic".to_owned(), vec!["claude-haiku-4-5".to_owned()]),
+                (
+                    "command-code".to_owned(),
+                    vec!["claude-haiku-4-5".to_owned()],
+                ),
+            ]
+            .into(),
+            default_provider: Some("command-code".into()),
+            ..default_config()
+        };
+        let (_, targets) = routed(&cfg, "claude-haiku-4-5");
+        assert_eq!(targets, ["command-code/claude-haiku-4-5"]);
+        // Without the default among them, the first provider in name order wins.
+        let cfg = Config {
+            default_provider: Some("openai".into()),
+            ..cfg
+        };
+        let (_, targets) = routed(&cfg, "claude-haiku-4-5");
+        assert_eq!(targets, ["anthropic/claude-haiku-4-5"]);
+    }
+
+    #[tokio::test]
+    async fn family_alias_routes_to_the_newest_listed_model() {
+        let cfg = Config {
+            models: [(
+                "anthropic".to_owned(),
+                vec![
+                    "claude-haiku-4-5".to_owned(),
+                    "claude-haiku-5-5".to_owned(),
+                    "claude-haiku-4-5-20251001".to_owned(),
+                    "claude-sonnet-4-6".to_owned(),
+                ],
+            )]
+            .into(),
+            ..default_config()
+        };
+        let (_, targets) = routed(&cfg, "haiku");
+        assert_eq!(targets, ["anthropic/claude-haiku-5-5"]);
+        let (_, targets) = routed(&cfg, "sonnet");
+        assert_eq!(targets, ["anthropic/claude-sonnet-4-6"]);
+    }
+
+    #[tokio::test]
+    async fn family_alias_skips_providers_that_cannot_serve_now() {
+        let cfg = Config {
+            models: [
+                (
+                    "command-code".to_owned(),
+                    vec!["claude-haiku-5-5".to_owned()],
+                ),
+                ("kiro".to_owned(), vec!["claude-haiku-4.5".to_owned()]),
+            ]
+            .into(),
+            ..default_config()
+        };
+        let st = Gateway::new(&cfg).expect("gateway");
+        {
+            let mut pool = st.lock_pool();
+            pool.add("command-code", "cmd1");
+            let later = Instant::now() + Duration::from_secs(600);
+            pool.restore_cooldown("command-code", "cmd1", later, pool::Reason::Quota);
+        }
+        let info = st.info(json!({ "model": "haiku" }).to_string().as_bytes());
+        assert_eq!(
+            (info.provider.as_str(), info.model.as_str()),
+            ("kiro", "claude-haiku-4.5")
+        );
+    }
+
+    #[tokio::test]
     async fn unknown_default_provider_leaves_a_bare_model_to_the_fallback() {
         let cfg = Config {
             default_provider: Some("nope".into()),
@@ -2321,7 +2487,7 @@ mod tests {
         };
         let st = Gateway::new(&cfg).expect("gateway");
         let body = json!({ "model": "gpt-6.1-sol" }).to_string();
-        let info = RequestInfo::of(body.as_bytes(), st.default_provider.as_deref());
+        let info = st.info(body.as_bytes());
         assert_eq!(info.provider, "");
         assert!(st.route(&info).is_none());
     }
