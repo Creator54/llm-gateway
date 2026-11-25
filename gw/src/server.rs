@@ -629,28 +629,59 @@ impl Gateway {
             )
         };
         let usable = |p: &str| self.adapters.contains_key(p);
+        let fallback = default
+            .map(providers::canonical)
+            .filter(|p| providers::is_provider(p));
+        // A default that publishes no list may still serve the id; leave it there.
+        let is_alias = !asked.contains(['-', '.', '/']);
+        if let Some(provider) = fallback.filter(|p| !listed.contains_key(*p)) {
+            let hit = is_alias
+                .then(|| self.alias(asked, &listed, default))
+                .flatten();
+            return hit.or_else(|| Some((provider.to_owned(), asked.to_owned())));
+        }
         if let Some((provider, _)) =
             owners().find(|(p, ids)| usable(p) && ids.iter().any(|m| m == asked))
         {
             return Some((provider.clone(), asked.to_owned()));
         }
-        if !asked.contains(['-', '.', '/']) {
-            let prefix = format!("claude-{asked}-");
-            let now = Instant::now();
-            let pool = self.lock_pool();
-            // An alias asks for "a haiku", not a provider: skip ones that cannot serve now.
-            let ready = |p: &str| usable(p) && pool.blocked(p, false, now).is_none();
-            let newest = owners()
-                .filter(|(p, _)| ready(p))
-                .flat_map(|(p, ids)| ids.iter().map(move |m| (p, m)))
-                .filter(|(_, m)| m.starts_with(&prefix) && !is_dated(m))
-                .max_by(|a, b| version_key(a.1).cmp(&version_key(b.1)));
-            if let Some((provider, model)) = newest {
-                return Some((provider.clone(), model.clone()));
-            }
+        if let Some(hit) = is_alias
+            .then(|| self.alias(asked, &listed, default))
+            .flatten()
+        {
+            return Some(hit);
         }
-        let provider = default.map(providers::canonical)?;
-        providers::is_provider(provider).then(|| (provider.to_owned(), asked.to_owned()))
+        fallback.map(|provider| (provider.to_owned(), asked.to_owned()))
+    }
+
+    /// `haiku` → the newest plain `claude-haiku-<version>` a ready provider lists; the default
+    /// provider, then name order, wins ties.
+    fn alias(
+        &self,
+        family: &str,
+        listed: &BTreeMap<String, Vec<String>>,
+        default: Option<&str>,
+    ) -> Option<(String, String)> {
+        let prefix = format!("claude-{family}-");
+        let now = Instant::now();
+        let pool = self.lock_pool();
+        // An alias asks for "a haiku", not a provider: skip ones that cannot serve now.
+        let ready =
+            |p: &str| self.adapters.contains_key(p) && pool.blocked(p, false, now).is_none();
+        let preferred = listed.iter().filter(|(p, _)| Some(p.as_str()) == default);
+        let rest = listed.iter().filter(|(p, _)| Some(p.as_str()) != default);
+        preferred
+            .chain(rest)
+            .filter(|(p, _)| ready(p))
+            .flat_map(|(p, ids)| ids.iter().map(move |m| (p, m)))
+            .filter(|(_, m)| m.strip_prefix(&prefix).is_some_and(is_version))
+            .reduce(
+                |best, next| match version_key(next.1) > version_key(best.1) {
+                    true => next,
+                    false => best,
+                },
+            )
+            .map(|(p, m)| (p.clone(), m.clone()))
     }
 
     /// Provider id → model ids it lists: live discovery first, `[models]` for the rest.
@@ -1905,12 +1936,12 @@ fn absorb(tokens: &mut usage::Tokens, payload: &str) {
         tokens.merge(seen);
     }
 }
-/// A snapshot id like `claude-haiku-4-5-20251001`; aliases skip them for the plain name.
-fn is_dated(model: &str) -> bool {
-    model
-        .rsplit('-')
-        .next()
-        .is_some_and(|tail| tail.len() == 8 && tail.bytes().all(|b| b.is_ascii_digit()))
+/// `4-5`, `4.5` or `5`: a plain version, so snapshots (`4-5-20251001`) and variants
+/// (`4-5-thinking`) never stand in for an alias.
+fn is_version(rest: &str) -> bool {
+    let mut parts = rest.split(['-', '.']);
+    let short = |p: &str| (1..=2).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit());
+    parts.next().is_some_and(short) && parts.clone().count() <= 1 && parts.all(short)
 }
 
 /// Numeric parts of a model id in order, so `5-5` sorts above `4-6` and `4.5`.
@@ -2423,10 +2454,12 @@ mod tests {
         let (_, targets) = routed(&cfg, "claude-haiku-4-5");
         assert_eq!(targets, ["command-code/claude-haiku-4-5"]);
         // Without the default among them, the first provider in name order wins.
-        let cfg = Config {
+        let mut cfg = Config {
             default_provider: Some("openai".into()),
             ..cfg
         };
+        cfg.models
+            .insert("openai".to_owned(), vec!["gpt-6-luna".to_owned()]);
         let (_, targets) = routed(&cfg, "claude-haiku-4-5");
         assert_eq!(targets, ["anthropic/claude-haiku-4-5"]);
     }
@@ -2450,6 +2483,38 @@ mod tests {
         assert_eq!(targets, ["anthropic/claude-haiku-5-5"]);
         let (_, targets) = routed(&cfg, "sonnet");
         assert_eq!(targets, ["anthropic/claude-sonnet-4-6"]);
+    }
+
+    #[tokio::test]
+    async fn bare_model_stays_with_a_default_provider_that_lists_nothing() {
+        // The default publishes no list, so gw cannot tell it lacks the id.
+        let cfg = Config {
+            models: [("openai-api".to_owned(), vec!["gpt-5".to_owned()])].into(),
+            ..default_config()
+        };
+        let (_, targets) = routed(&cfg, "gpt-5");
+        assert_eq!(targets, ["openai/gpt-5"]);
+    }
+
+    #[tokio::test]
+    async fn family_alias_prefers_the_default_on_ties_and_skips_variants() {
+        let cfg = Config {
+            models: [
+                ("anthropic".to_owned(), vec!["claude-sonnet-4-5".to_owned()]),
+                (
+                    "kiro".to_owned(),
+                    vec![
+                        "claude-sonnet-4.5".to_owned(),
+                        "claude-sonnet-4-5-thinking".to_owned(),
+                    ],
+                ),
+            ]
+            .into(),
+            default_provider: Some("anthropic".into()),
+            ..default_config()
+        };
+        let (_, targets) = routed(&cfg, "sonnet");
+        assert_eq!(targets, ["anthropic/claude-sonnet-4-5"]);
     }
 
     #[tokio::test]
