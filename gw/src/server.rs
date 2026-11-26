@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -77,10 +77,28 @@ pub async fn serve(listener: tokio::net::TcpListener, cfg: Config) -> anyhow::Re
         tokio::spawn(async move {
             loop {
                 match crate::quota::load(&cfg, false).await {
-                    Ok((windows, _)) => *quota.lock().unwrap() = windows,
+                    Ok((windows, _)) => {
+                        *quota.lock().unwrap_or_else(|e| e.into_inner()) = windows;
+                    }
                     Err(e) => tracing::warn!(error = %e, "quota refresh failed"),
                 }
                 tokio::time::sleep(Duration::from_secs(300)).await;
+            }
+        });
+    }
+    if let Some(store) = state.store.as_ref() {
+        let store = Arc::downgrade(store);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(86_400)).await;
+                let Some(store) = store.upgrade() else {
+                    return;
+                };
+                match tokio::task::spawn_blocking(move || store.prune_expired()).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) => tracing::warn!(error = %e, "periodic store prune failed"),
+                    Err(e) => tracing::warn!(error = %e, "periodic store prune task failed"),
+                }
             }
         });
     }
@@ -206,6 +224,8 @@ struct Gateway {
     tidy: tidy::Options,
     /// Learned provider quirks; `None` when the store could not be opened.
     store: Option<Arc<Store>>,
+    /// In-memory cache of `prompt_cache_key` quirks so request transforms never block on SQLite.
+    quirks: Arc<Mutex<HashMap<(String, String), bool>>>,
     /// `None` when the state dir was unusable; requests still serve, rows are skipped.
     journal: Option<Arc<Journal>>,
     /// Combos from the config, so a route can expand to its targets.
@@ -251,6 +271,17 @@ impl Gateway {
                 None
             }
         };
+        let mut quirks = HashMap::new();
+        if let Some(store) = store.as_deref() {
+            if let Ok(rows) = store.all_quirks("prompt_cache_key") {
+                for (provider, model, value) in rows {
+                    if let Some(parsed) = parse_bool_quirk(&value) {
+                        quirks.insert((provider, model), parsed);
+                    }
+                }
+            }
+        }
+        let quirks = Arc::new(Mutex::new(quirks));
         let journal = store
             .as_ref()
             .map(|store| Arc::new(Journal::start(Arc::clone(store))));
@@ -293,6 +324,7 @@ impl Gateway {
             cache: cfg.cache_options(),
             tidy: cfg.tidy_options(),
             store,
+            quirks,
             journal,
             adapters,
             pool: Mutex::new(pool::Pool::new()),
@@ -597,17 +629,12 @@ impl Gateway {
 
     /// Whether an upstream is known to accept `prompt_cache_key` for `model`.
     fn cache_key_support(&self, model: &str) -> Option<bool> {
-        let store = self.store.as_deref()?;
         let (provider, _) = route_of(model);
-        let value = store
-            .get_quirk(&provider, model, "prompt_cache_key")
-            .ok()
-            .flatten()?;
-        match value.as_str() {
-            "true" | "1" => Some(true),
-            "false" | "0" => Some(false),
-            _ => None,
-        }
+        self.quirks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(provider, model.to_owned()))
+            .copied()
     }
 
     /// Add `gw_unavailable` (the reason) to each listed model that cannot serve right now: its
@@ -912,7 +939,7 @@ impl Gateway {
         };
         self.sync(&creds);
         let session = info.session.clone();
-        self.restore(&session, &route);
+        self.restore(&session, &route).await;
         let budget = self.budget(&route);
         let stream = stream_requested(&plan.body);
         let mut last: Option<provider::Failure> = None;
@@ -976,7 +1003,7 @@ impl Gateway {
                             tracing::warn!(error = %e, "could not clear the disabled marker");
                         }
                     }
-                    self.remember(&session, &route, &target, &id, index);
+                    self.remember(&session, &route, &target, &id, index).await;
                     // Clearing on success keeps the gauge honest after a recovery.
                     self.metrics.set_cooling(&target.provider, &id, false);
                     return Some(self.adapter_reply(reply, plan.clone(), started, &id, &target));
@@ -1004,7 +1031,7 @@ impl Gateway {
                         %status,
                         "model unavailable; skipping the target"
                     );
-                    self.hold_model(&target.provider, &target.model);
+                    self.hold_model(&target.provider, &target.model).await;
                     last = Some(provider::Failure::Fatal { status, body });
                 }
                 AttemptResult::Stop(failure @ provider::Failure::Fatal { .. }) => {
@@ -1012,7 +1039,7 @@ impl Gateway {
                     // model list and later combos.
                     if let provider::Failure::Fatal { status, body } = &failure {
                         if model_unavailable(*status, body) {
-                            self.hold_model(&target.provider, &target.model);
+                            self.hold_model(&target.provider, &target.model).await;
                         }
                     }
                     return Some(failure_reply(shape, failure));
@@ -1051,7 +1078,7 @@ impl Gateway {
                 });
             }
             if combo.strategy == combo::Strategy::QuotaAware {
-                let windows = self.quota.lock().unwrap();
+                let windows = self.quota.lock().unwrap_or_else(|e| e.into_inner());
                 let room = |t: &combo::Target| {
                     crate::quota::headroom(&windows, &t.provider, &t.model).unwrap_or(-1.0)
                 };
@@ -1103,7 +1130,7 @@ impl Gateway {
     }
 
     /// Sit a refused model out for a while, and remember it across a restart.
-    fn hold_model(&self, provider: &str, model: &str) {
+    async fn hold_model(&self, provider: &str, model: &str) {
         self.lock_pool().set_unavailable(
             provider,
             model,
@@ -1114,13 +1141,14 @@ impl Gateway {
             model,
             crate::store::MODEL_HOLD,
             pool::UNAVAILABLE_COOLDOWN,
-        );
+        )
+        .await;
     }
 
     /// Remember a long account cooldown so a restart does not cost a rejected request.
     /// A short rate limit is not worth a write, and a disabled account is kept in the
     /// credential file already.
-    fn persist_cooldown(&self, provider: &str, account: &str) {
+    async fn persist_cooldown(&self, provider: &str, account: &str) {
         let held = self
             .lock_pool()
             .accounts(provider)
@@ -1133,17 +1161,23 @@ impl Gateway {
                 account,
                 reason.as_str(),
                 until.saturating_duration_since(Instant::now()),
-            );
+            )
+            .await;
         }
     }
 
-    fn save_hold(&self, provider: &str, subject: &str, kind: &str, lasts: Duration) {
-        let Some(store) = self.store.as_deref() else {
+    async fn save_hold(&self, provider: &str, subject: &str, kind: &str, lasts: Duration) {
+        let Some(store) = self.store.clone() else {
             return;
         };
         let until = crate::store::now_secs() + lasts.as_secs() as i64;
-        if let Err(e) = store.put_hold(provider, subject, kind, until) {
-            tracing::warn!(error = %e, "could not persist a cooldown");
+        let (provider, subject, kind) = (provider.to_owned(), subject.to_owned(), kind.to_owned());
+        match tokio::task::spawn_blocking(move || store.put_hold(&provider, &subject, &kind, until))
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(error = %e, "could not persist a cooldown"),
+            Err(e) => tracing::warn!(error = %e, "cooldown persist task failed"),
         }
     }
 
@@ -1308,7 +1342,7 @@ impl Gateway {
                         .report(provider_name, &account.id, outcome, now);
                     // Mirror the cooldown so a scrape shows which accounts are out.
                     self.metrics.set_cooling(provider_name, &account.id, true);
-                    self.persist_cooldown(provider_name, &account.id);
+                    self.persist_cooldown(provider_name, &account.id).await;
                     tracing::warn!(
                         provider = provider_name,
                         account = %account.id,
@@ -1324,15 +1358,18 @@ impl Gateway {
     }
 
     /// Put the session back on the target and account the store remembered.
-    fn restore(&self, session: &str, route: &Route) {
+    async fn restore(&self, session: &str, route: &Route) {
         // A pinned route overrides whatever the session used before.
         if session.is_empty() || route.pin.is_some() {
             return;
         }
-        let Some(store) = self.store.as_deref() else {
+        let Some(store) = self.store.clone() else {
             return;
         };
-        let Ok(Some(row)) = store.get_session(session) else {
+        let session_owned = session.to_owned();
+        let Ok(Ok(Some(row))) =
+            tokio::task::spawn_blocking(move || store.get_session(&session_owned)).await
+        else {
             return;
         };
         let Some(index) = route
@@ -1354,7 +1391,7 @@ impl Gateway {
     }
 
     /// Keep the session on the target and account that just served it.
-    fn remember(
+    async fn remember(
         &self,
         session: &str,
         route: &Route,
@@ -1374,10 +1411,16 @@ impl Gateway {
         if session.is_empty() {
             return;
         }
-        if let Some(store) = self.store.as_deref() {
+        if let Some(store) = self.store.clone() {
+            let session = session.to_owned();
             let key = format!("{}/{}", target.provider, target.model);
-            if let Err(e) = store.put_session(session, &key, account) {
-                tracing::debug!(error = %e, "session pin not saved");
+            let account = account.to_owned();
+            match tokio::task::spawn_blocking(move || store.put_session(&session, &key, &account))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::debug!(error = %e, "session pin not saved"),
+                Err(e) => tracing::debug!(error = %e, "session pin task failed"),
             }
         }
     }
@@ -1502,6 +1545,7 @@ impl Gateway {
                 metrics: Arc::clone(&self.metrics),
                 ttfb: None,
                 store: self.store.clone(),
+                quirks: Arc::clone(&self.quirks),
             }),
         };
         let mut response = Response::new(Body::from_stream(tracked));
@@ -1551,6 +1595,7 @@ impl Gateway {
                 metrics: Arc::clone(&self.metrics),
                 ttfb: None,
                 store: self.store.clone(),
+                quirks: Arc::clone(&self.quirks),
             }),
         };
         let mut response = Response::new(Body::from_stream(tracked));
@@ -1579,6 +1624,7 @@ impl Gateway {
             metrics: Arc::clone(&self.metrics),
             ttfb: None,
             store: self.store.clone(),
+            quirks: Arc::clone(&self.quirks),
         }
         .finish(tokens);
     }
@@ -1684,6 +1730,14 @@ fn route_of(model: &str) -> (String, String) {
     }
 }
 
+fn parse_bool_quirk(value: &str) -> Option<bool> {
+    match value {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 /// What the client asked for, read without an adapter.
 #[derive(Clone)]
 struct RequestInfo {
@@ -1776,6 +1830,8 @@ struct Track {
     ttfb: Option<f64>,
     /// Used to remember that an upstream accepts `prompt_cache_key`.
     store: Option<Arc<Store>>,
+    /// In-memory quirk cache shared with `Gateway`.
+    quirks: Arc<Mutex<HashMap<(String, String), bool>>>,
 }
 
 impl Track {
@@ -1821,24 +1877,24 @@ impl Track {
         if tokens.cached_read == 0 {
             return;
         }
-        let Some(store) = self.store.as_deref() else {
+        let key = (self.info.provider.clone(), self.info.model.clone());
+        {
+            let mut quirks = self.quirks.lock().unwrap_or_else(|e| e.into_inner());
+            if quirks.contains_key(&key) {
+                return;
+            }
+            quirks.insert(key.clone(), true);
+        }
+        let Some(store) = self.store.clone() else {
             return;
         };
-        if store
-            .get_quirk(&self.info.provider, &self.info.model, "prompt_cache_key")
-            .ok()
-            .flatten()
-            .is_some()
-        {
-            return;
-        }
-        if let Err(error) = store.set_quirk(
-            &self.info.provider,
-            &self.info.model,
-            "prompt_cache_key",
-            "true",
-        ) {
-            tracing::debug!(%error, "could not record prompt_cache_key support");
+        let (provider, model) = key;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                if let Err(error) = store.set_quirk(&provider, &model, "prompt_cache_key", "true") {
+                    tracing::debug!(%error, "could not record prompt_cache_key support");
+                }
+            });
         }
     }
 
@@ -2624,8 +2680,8 @@ mod tests {
             pool::Outcome::Quota { reset_after: None },
             now,
         );
-        first.persist_cooldown("command-code", "cmd1");
-        first.hold_model("command-code", "gpt-6.2-sol");
+        first.persist_cooldown("command-code", "cmd1").await;
+        first.hold_model("command-code", "gpt-6.2-sol").await;
         drop(first);
 
         let second = Gateway::new(&cfg).expect("gateway");

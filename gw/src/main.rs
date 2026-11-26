@@ -831,8 +831,8 @@ async fn status(
 ) -> anyhow::Result<()> {
     let state_dir = &cfg.state_dir;
     let seconds = parse_window(since)?;
-    let store = gw::store::Store::open(state_dir)?;
-    let mut rows = store.usage_summary(gw::store::now_secs() - seconds)?;
+    let mut rows =
+        gw::store::Store::usage_summary_readonly(state_dir, gw::store::now_secs() - seconds)?;
     gw::store::label_accounts(&mut rows, state_dir)?;
     // Status reads the last fetch; only `--refresh` (or having none yet) asks the providers.
     let (windows, failures, fetched_at) = match gw::quota::saved(cfg).filter(|_| !refresh) {

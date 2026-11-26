@@ -1,7 +1,7 @@
 //! Small SQLite state: learned provider quirks, sessions, usage.
 
 use anyhow::{bail, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::{
     fs::{DirBuilder, OpenOptions},
     io::ErrorKind,
@@ -208,9 +208,32 @@ impl Store {
             conn: Mutex::new(conn),
             read: Mutex::new(read),
         };
-        store.prune_sessions(RETENTION_DAYS)?;
-        store.prune_usage(RETENTION_DAYS)?;
+        store.prune_expired()?;
         Ok(store)
+    }
+
+    /// Read usage totals without creating, migrating, or pruning the database.
+    pub fn usage_summary_readonly(state_dir: &Path, since_ts: i64) -> Result<Vec<UsageSummary>> {
+        let db = state_dir.join("gw.db");
+        if !db.exists() {
+            return Ok(Vec::new());
+        }
+        let conn = Connection::open_with_flags(
+            &db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("open {}", db.display()))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        conn.pragma_update(None, "cache_size", CACHE_SIZE_KIB)?;
+        conn.pragma_update(None, "query_only", true)?;
+        query_usage_summary(&conn, since_ts)
+    }
+
+    /// Drop sessions and usage rows past the retention window.
+    pub fn prune_expired(&self) -> Result<(usize, usize)> {
+        let sessions = self.prune_sessions(RETENTION_DAYS)?;
+        let usage = self.prune_usage(RETENTION_DAYS)?;
+        Ok((sessions, usage))
     }
 
     /// Recover from a poisoned lock so a panicked caller cannot wedge the gateway.
@@ -232,6 +255,14 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?)
+    }
+
+    /// Load every `(provider, model, value)` stored under `key`.
+    pub fn all_quirks(&self, key: &str) -> Result<Vec<(String, String, String)>> {
+        let read = self.read();
+        let mut stmt = read.prepare("SELECT provider, model, value FROM quirks WHERE key = ?1")?;
+        let rows = stmt.query_map([key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Insert or replace a learned fact.
@@ -376,38 +407,42 @@ impl Store {
     /// Totals per provider/model/account for rows at or after `since_ts`.
     pub fn usage_summary(&self, since_ts: i64) -> Result<Vec<UsageSummary>> {
         let conn = self.read();
-        let mut stmt = conn.prepare(
-            "SELECT provider, model, account, COUNT(*), SUM(status >= 400),
-                    SUM(input), SUM(cached_read), SUM(cache_write), SUM(output)
-             FROM usage
-             WHERE ts >= ?1
-             GROUP BY provider, model, account
-             ORDER BY provider, model, account",
-        )?;
-        let rows = stmt.query_map([since_ts], |r| {
-            let input: i64 = r.get(5)?;
-            let cached_read: i64 = r.get(6)?;
-            let cache_write: i64 = r.get(7)?;
-            let total_input = input + cached_read + cache_write;
-            Ok(UsageSummary {
-                provider: r.get(0)?,
-                model: r.get(1)?,
-                account: r.get(2)?,
-                requests: r.get::<_, i64>(3)? as u64,
-                errors: r.get::<_, i64>(4)? as u64,
-                input: input as u64,
-                cached_read: cached_read as u64,
-                cache_write: cache_write as u64,
-                output: r.get::<_, i64>(8)? as u64,
-                cache_read_share: if total_input == 0 {
-                    0.0
-                } else {
-                    (cached_read as f64 / total_input as f64).min(1.0)
-                },
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        query_usage_summary(&conn, since_ts)
     }
+}
+
+fn query_usage_summary(conn: &Connection, since_ts: i64) -> Result<Vec<UsageSummary>> {
+    let mut stmt = conn.prepare(
+        "SELECT provider, model, account, COUNT(*), SUM(status >= 400),
+                SUM(input), SUM(cached_read), SUM(cache_write), SUM(output)
+         FROM usage
+         WHERE ts >= ?1
+         GROUP BY provider, model, account
+         ORDER BY provider, model, account",
+    )?;
+    let rows = stmt.query_map([since_ts], |r| {
+        let input: i64 = r.get(5)?;
+        let cached_read: i64 = r.get(6)?;
+        let cache_write: i64 = r.get(7)?;
+        let total_input = input + cached_read + cache_write;
+        Ok(UsageSummary {
+            provider: r.get(0)?,
+            model: r.get(1)?,
+            account: r.get(2)?,
+            requests: r.get::<_, i64>(3)? as u64,
+            errors: r.get::<_, i64>(4)? as u64,
+            input: input as u64,
+            cached_read: cached_read as u64,
+            cache_write: cache_write as u64,
+            output: r.get::<_, i64>(8)? as u64,
+            cache_read_share: if total_input == 0 {
+                0.0
+            } else {
+                (cached_read as f64 / total_input as f64).min(1.0)
+            },
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 fn create_private_dir(dir: &Path) -> Result<()> {
@@ -764,6 +799,72 @@ mod tests {
         assert_eq!(anthropic.output, 100);
         assert!((anthropic.cache_read_share - 30.0 / 60.0).abs() < 1e-9);
     }
+    #[test]
+    fn usage_summary_readonly_does_not_create_or_prune() {
+        let dir = TempDir::new("readonly");
+        assert!(Store::usage_summary_readonly(dir.path(), 0)
+            .unwrap()
+            .is_empty());
+        assert!(!dir.path().join("gw.db").exists());
+
+        let old = now_secs() - (RETENTION_DAYS as i64 + 5) * 86_400;
+        {
+            let store = Store::open(dir.path()).unwrap();
+            store
+                .append_usage(&row(old, "openai", "m", 1, 0, 0, 1))
+                .unwrap();
+        }
+        let rows = Store::usage_summary_readonly(dir.path(), 0).unwrap();
+        assert_eq!(rows[0].requests, 1);
+    }
+
+    #[test]
+    fn label_accounts_scopes_labels_by_provider() {
+        let dir = TempDir::new("labels");
+        let creds = crate::creds::Store::load(dir.path()).unwrap();
+        for (provider, label) in [("openai", "oa-work"), ("anthropic", "ant-work")] {
+            creds.upsert(crate::creds::Entry {
+                provider: provider.into(),
+                id: "shared-id".into(),
+                label: Some(label.into()),
+                paused: false,
+                needs_reauth: false,
+                last_error: None,
+                disabled_until: None,
+                credential: crate::creds::Secret::ApiKey { key: "k".into() },
+            });
+        }
+        creds.save().unwrap();
+        let mut rows = vec![
+            UsageSummary {
+                provider: "openai".into(),
+                model: "m".into(),
+                account: "shared-id".into(),
+                requests: 1,
+                errors: 0,
+                input: 1,
+                cached_read: 0,
+                cache_write: 0,
+                output: 1,
+                cache_read_share: 0.0,
+            },
+            UsageSummary {
+                provider: "anthropic".into(),
+                model: "c".into(),
+                account: "shared-id".into(),
+                requests: 1,
+                errors: 0,
+                input: 1,
+                cached_read: 0,
+                cache_write: 0,
+                output: 1,
+                cache_read_share: 0.0,
+            },
+        ];
+        label_accounts(&mut rows, dir.path()).unwrap();
+        assert_eq!(rows[0].account, "oa-work");
+        assert_eq!(rows[1].account, "ant-work");
+    }
 }
 
 /// Replace each row's account id with the label the user gave that account.
@@ -771,13 +872,14 @@ pub fn label_accounts(
     rows: &mut [UsageSummary],
     state_dir: &std::path::Path,
 ) -> anyhow::Result<()> {
-    let names: std::collections::HashMap<String, String> = crate::creds::Store::load(state_dir)?
-        .all()
-        .into_iter()
-        .filter_map(|e| e.label.map(|label| (e.id, label)))
-        .collect();
+    let names: std::collections::HashMap<(String, String), String> =
+        crate::creds::Store::load(state_dir)?
+            .all()
+            .into_iter()
+            .filter_map(|e| e.label.map(|label| ((e.provider, e.id), label)))
+            .collect();
     for row in rows {
-        if let Some(label) = names.get(&row.account) {
+        if let Some(label) = names.get(&(row.provider.clone(), row.account.clone())) {
             row.account.clone_from(label);
         }
     }
