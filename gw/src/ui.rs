@@ -13,7 +13,7 @@ const RED: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Red)));
 const BOLD: Style = Style::new().bold();
 const DIM: Style = Style::new().dimmed();
 
-/// Default line width when `COLUMNS` is unset.
+/// Default line width when `COLUMNS` is unset and stdout is not a terminal.
 const DEFAULT_WIDTH: usize = 100;
 
 struct Symbols {
@@ -56,6 +56,7 @@ impl Ui {
         let width = env("COLUMNS")
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|w| *w >= 20)
+            .or_else(terminal_width)
             .unwrap_or(DEFAULT_WIDTH);
         let (no_color, term) = (env("NO_COLOR"), env("TERM"));
         let (force, force_cli) = (env("FORCE_COLOR"), env("CLICOLOR_FORCE"));
@@ -192,11 +193,10 @@ impl Ui {
     pub fn render_kv(&self, rows: &[(&str, &str)]) -> String {
         let key_w = rows.iter().map(|(k, _)| chars(k)).max().unwrap_or(0);
         let avail = self.width.saturating_sub(key_w + 2).max(8);
-        let dots = self.sym().dots;
         let mut out = String::new();
         for (key, value) in rows {
             let pad = " ".repeat(key_w - chars(key) + 2);
-            for chunk in wrap(value, avail, dots) {
+            for chunk in wrap(value, avail) {
                 out.push_str(&format!(
                     "{}{pad}{}\n",
                     self.paint(self.color, DIM, key),
@@ -228,7 +228,7 @@ impl Ui {
         // longer cells wrap instead of being cropped with an ellipsis.
         let lines_for = |cells: &[&str]| -> Vec<String> {
             let chunked: Vec<Vec<String>> = (0..cols)
-                .map(|i| wrap(cells.get(i).copied().unwrap_or(""), widths[i], dots))
+                .map(|i| wrap(cells.get(i).copied().unwrap_or(""), widths[i]))
                 .collect();
             let line_count = chunked.iter().map(|c| c.len()).max().unwrap_or(1);
             (0..line_count)
@@ -329,6 +329,27 @@ fn env(key: &str) -> Option<String> {
     std::env::var(key).ok()
 }
 
+/// Query stdout's terminal width via `TIOCGWINSZ`, when stdout is a terminal.
+#[cfg(unix)]
+fn terminal_width() -> Option<usize> {
+    if !std::io::stdout().is_terminal() {
+        return None;
+    }
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    // SAFETY: `STDOUT_FILENO` is a valid descriptor and `ws` is a properly aligned `winsize`.
+    let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
+    if rc == 0 && ws.ws_col >= 20 {
+        Some(ws.ws_col as usize)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(unix))]
+fn terminal_width() -> Option<usize> {
+    None
+}
+
 fn symbols(gw_ascii: Option<String>, lc_all: Option<String>, lang: Option<String>) -> bool {
     use_unicode(gw_ascii.as_deref(), lc_all.as_deref(), lang.as_deref())
 }
@@ -360,53 +381,74 @@ fn pad(text: &str, width: usize, dots: &str) -> String {
     format!("{text}{fill}")
 }
 
-/// Split text into chunks of at most `width` characters (honoring the
-/// truncation marker width), so overlong values wrap instead of being cropped.
-fn wrap(text: &str, width: usize, dots: &str) -> Vec<String> {
-    if chars(text) <= width {
+/// Split text into chunks of at most `width` characters so overlong values
+/// wrap onto extra lines instead of being cropped.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let chunk = width.max(1);
+    if chars(text) <= chunk {
         return vec![text.to_string()];
     }
-    let chunk = width.saturating_sub(chars(dots)).max(1);
     let mut chunks = Vec::new();
     let mut current = String::new();
+    let mut count = 0;
     for ch in text.chars() {
-        if !current.is_empty() && chars(&current) >= chunk {
+        if count >= chunk {
             chunks.push(std::mem::take(&mut current));
+            count = 0;
         }
         current.push(ch);
+        count += 1;
     }
     if !current.is_empty() {
         chunks.push(current);
     }
-    if chunks.is_empty() {
-        chunks.push(String::new());
-    }
     chunks
 }
 
-/// Shrink natural column widths to `available`, proportionally, largest first.
+/// Shrink natural column widths to `available` by trimming the widest columns first.
+/// Short columns keep their full width unless wider columns have already shrunk to match them.
 fn fit(nat: &[usize], available: usize) -> Vec<usize> {
-    let total: usize = nat.iter().sum();
-    if total <= available {
-        return nat.to_vec();
-    }
-    let mut widths: Vec<usize> = nat
-        .iter()
-        .map(|&w| (w * available / total).max(1))
-        .collect();
-    loop {
-        let sum: usize = widths.iter().sum();
-        if sum <= available {
-            return widths;
-        }
-        let Some(i) = (0..widths.len()).max_by_key(|&i| widths[i]) else {
-            return widths;
+    let mut widths = nat.to_vec();
+    let mut total: usize = widths.iter().sum();
+    while total > available {
+        let Some(&max_w) = widths.iter().max() else {
+            break;
         };
-        if widths[i] <= 1 {
-            return widths;
+        if max_w <= 1 {
+            break;
         }
-        widths[i] -= 1;
+        let count_max = widths.iter().filter(|&&w| w == max_w).count();
+        let next_w = widths
+            .iter()
+            .copied()
+            .filter(|&w| w < max_w)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let excess = total - available;
+        let drop_each = (excess / count_max).min(max_w - next_w);
+        if drop_each > 0 {
+            for w in &mut widths {
+                if *w == max_w {
+                    *w -= drop_each;
+                }
+            }
+            total -= drop_each * count_max;
+        } else {
+            let mut rem = excess;
+            for w in &mut widths {
+                if rem == 0 {
+                    break;
+                }
+                if *w == max_w {
+                    *w -= 1;
+                    rem -= 1;
+                }
+            }
+            total -= excess;
+        }
     }
+    widths
 }
 
 /// "✓ msg"
@@ -642,8 +684,71 @@ mod tests {
     #[test]
     fn fit_shrinks_largest_first() {
         assert_eq!(fit(&[5, 5], 100), vec![5, 5]);
-        let fitted = fit(&[60, 60], 40);
-        assert!(fitted.iter().sum::<usize>() <= 40);
-        assert!(fitted.iter().all(|w| *w >= 1));
+        assert_eq!(fit(&[60, 60], 40), vec![20, 20]);
+        assert_eq!(fit(&[60, 60], 41), vec![20, 21]);
+        // Only the wide column shrinks when excess is small; short columns stay intact.
+        assert_eq!(
+            fit(&[12, 27, 10, 4, 4, 5, 6, 6, 3, 7], 82),
+            vec![12, 25, 10, 4, 4, 5, 6, 6, 3, 7]
+        );
+        // Tighter budget still preserves short numeric columns.
+        assert_eq!(
+            fit(&[12, 27, 10, 4, 4, 5, 6, 6, 3, 7], 62),
+            vec![9, 9, 9, 4, 4, 5, 6, 6, 3, 7]
+        );
+    }
+
+    #[test]
+    fn wrap_uses_full_column_width() {
+        assert_eq!(wrap("hit", 2), vec!["hi", "t"]);
+        assert_eq!(wrap("abcdef", 3), vec!["abc", "def"]);
+        assert_eq!(wrap("command-code", 10), vec!["command-co", "de"]);
+    }
+
+    #[test]
+    fn stats_table_keeps_numeric_columns_unwrapped_at_100_cols() {
+        let headers = [
+            "provider", "model", "account", "reqs", "errs", "in", "out", "cached", "hit", "~cost",
+        ];
+        let rows: [&[&str]; 2] = [
+            &[
+                "command-code",
+                "stealth/glyph-cluster:free",
+                "gemini-api",
+                "1.8k",
+                "0",
+                "98.4k",
+                "360.7k",
+                "161.5M",
+                "96%",
+                "$104.00",
+            ],
+            &[
+                "gemini-api",
+                "gemini-2.5-flash",
+                "gemini-api",
+                "5",
+                "0",
+                "159",
+                "96",
+                "0",
+                "0%",
+                "$0.0003",
+            ],
+        ];
+        let out = plain(100).render_table(&headers, &rows);
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines.iter().all(|l| chars(l) <= 100));
+        // Header stays on a single line (no vertical "h / i / t" split).
+        assert!(
+            lines[0].contains("reqs") && lines[0].contains("hit") && lines[0].contains("~cost")
+        );
+        // Short numeric cells stay intact on their row's first line.
+        assert!(lines[1].contains("command-code"));
+        assert!(lines[1].contains("gemini-api"));
+        assert!(lines[1].contains("161.5M"));
+        assert!(lines[1].contains("96%"));
+        assert!(lines[1].contains("$104.00"));
+        assert!(lines.last().unwrap().contains("$0.0003"));
     }
 }
