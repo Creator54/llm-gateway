@@ -101,16 +101,16 @@ pub fn run(command: Command, home: &Path) -> Result<()> {
                 selected.as_deref().and_then(Path::to_str),
             )?;
             if let Some(binary) = selected {
-                r.data["agy_binary"] = serde_json::json!(binary);
+                r.set_binary(&binary)?;
             }
-            find_binary(home, r.data["agy_binary"].as_str())?;
+            find_binary(home, r.binary())?;
             r.save()?;
             println!("AGY registry ready. Add a profile with: gw agy-cli add NAME");
             return Ok(());
         }
         Command::Doctor { acp: true } => {
             let r = Registry::open(home, false, false)?;
-            return launch::probe(&find_binary(home, r.data["agy_binary"].as_str())?);
+            return launch::probe(&find_binary(home, r.binary())?);
         }
         _ => (),
     }
@@ -139,17 +139,16 @@ pub fn run(command: Command, home: &Path) -> Result<()> {
         Command::Remove { profile } => r.move_profile(&profile, false),
         Command::Restore { profile } => r.move_profile(&profile, true),
         Command::Sync => {
-            find_binary(home, r.data["agy_binary"].as_str())?;
-            for n in r.data["profiles"]
-                .as_object()
-                .unwrap()
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>()
-            {
-                if r.data["profiles"][&n]["enabled"].as_bool().unwrap_or(true) {
-                    r.layout(&n)?;
-                }
+            find_binary(home, r.binary())?;
+            let enabled_profiles: Vec<String> = r
+                .data
+                .profiles
+                .iter()
+                .filter(|(_, meta)| meta.enabled)
+                .map(|(name, _)| name.clone())
+                .collect();
+            for n in enabled_profiles {
+                r.layout(&n)?;
             }
             r.save()
         }
@@ -160,7 +159,7 @@ pub fn run(command: Command, home: &Path) -> Result<()> {
         Command::Launcher { profile, json } => {
             let s = r.state(&profile, true)?;
             ensure!(s.is_dir(), "profile state missing; run gw agy-cli sync");
-            find_binary(home, r.data["agy_binary"].as_str())?;
+            find_binary(home, r.binary())?;
             let spec = serde_json::json!({"command":std::env::current_exe()?,"args":["agy-cli","acp",profile]});
             if json {
                 println!("{}", serde_json::to_string(&spec)?);
@@ -170,9 +169,9 @@ pub fn run(command: Command, home: &Path) -> Result<()> {
             Ok(())
         }
         Command::Doctor { acp: false } => {
-            find_binary(home, r.data["agy_binary"].as_str())?;
+            find_binary(home, r.binary())?;
             launch::namespace_check()?;
-            for n in r.data["profiles"].as_object().unwrap().keys() {
+            for n in r.data.profiles.keys() {
                 let s = r.state(n, false)?;
                 ensure!(s.is_dir(), "profile state missing; run gw agy-cli sync");
                 let _ = profiles::lock(&s.join(".running.lock"), false, true)?;

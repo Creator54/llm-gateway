@@ -766,3 +766,57 @@ fn canonical_cli_name_and_legacy_alias_share_registry() {
         assert_eq!(v["args"], json!(["agy-cli", "acp", "test"]));
     }
 }
+
+#[test]
+fn agy_isolates_xdg_directories_per_profile() {
+    if !namespaces_available() {
+        eprintln!("SKIP: namespaces unavailable");
+        return;
+    }
+    let h = Home::new();
+    h.ok(&["agy", "setup"]);
+    h.ok(&["agy", "add", "agy1"]);
+    h.ok(&["agy", "add", "agy2"]);
+    let binary = h.0.join(".local/bin/agy");
+    fs::write(
+        &binary,
+        r#"#!/bin/sh
+printf '%s\n' "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR"
+printf '%s' "$1" > "$XDG_CONFIG_HOME/marker"
+"#,
+    )
+    .unwrap();
+    let expected_root = h.0.join(".gemini/antigravity-cli/.xdg");
+    let o1 = Command::new(env!("CARGO_BIN_EXE_gw"))
+        .args(["agy", "run", "agy1", "--", "one"])
+        .env("HOME", &h.0)
+        .env("XDG_CONFIG_HOME", h.0.join("host-config"))
+        .output()
+        .unwrap();
+    assert!(
+        o1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&o1.stderr)
+    );
+    let lines: Vec<&str> = std::str::from_utf8(&o1.stdout).unwrap().lines().collect();
+    assert_eq!(
+        lines,
+        [
+            expected_root.join("config").to_str().unwrap(),
+            expected_root.join("data").to_str().unwrap(),
+            expected_root.join("state").to_str().unwrap(),
+            expected_root.join("cache").to_str().unwrap(),
+            expected_root.join("runtime").to_str().unwrap(),
+        ]
+    );
+    h.ok(&["agy", "run", "agy2", "--", "two"]);
+    assert_eq!(
+        fs::read_to_string(h.state("agy1").join(".xdg/config/marker")).unwrap(),
+        "one"
+    );
+    assert_eq!(
+        fs::read_to_string(h.state("agy2").join(".xdg/config/marker")).unwrap(),
+        "two"
+    );
+    assert!(!h.0.join("host-config").exists());
+}

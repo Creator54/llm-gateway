@@ -15,20 +15,37 @@ pub fn run_profile(registry: Registry, name: &str, args: &[OsString]) -> Result<
     let state = registry.state(name, true)?;
     ensure!(state.is_dir(), "profile state missing; run gw agy-cli sync");
     let lock = profiles::lock(&state.join(".running.lock"), false, true)?;
-    let binary = super::find_binary(&registry.home, registry.data["agy_binary"].as_str())?;
+    let binary = super::find_binary(&registry.home, registry.binary())?;
+    let xdg = state.join(".xdg");
+    profiles::private_dir(&xdg)?;
+    for dir in ["config", "data", "state", "cache", "runtime"] {
+        profiles::private_dir(&xdg.join(dir))?;
+    }
     let target = registry.home.join(".gemini/antigravity-cli");
     profiles::private_dir(&target)?;
     drop(registry);
-    isolated(&state, &target, &binary, lock, args, &[])
+    isolated(&state, &target, &binary, lock, args)
 }
 
-pub(crate) fn isolated(
+fn set_pdeathsig(command: &mut Command) {
+    // Preserve the foreground process group for interactive login. The PID namespace
+    // and unshare's --kill-child tear down descendants when the supervisor exits.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+fn isolated(
     state: &Path,
     target: &Path,
     binary: &Path,
     lock: File,
     args: &[OsString],
-    env: &[(OsString, OsString)],
 ) -> Result<()> {
     let fd = lock.as_raw_fd();
     ensure!(
@@ -60,35 +77,37 @@ pub(crate) fn isolated(
         .args(args)
         .env_remove("AGY_PROFILE_NAME")
         .env_remove("AGY_PROFILE_LOCK_FD");
-    for key in [
-        "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_SESSION_TOKEN",
-        "AWS_PROFILE",
-        "AWS_DEFAULT_PROFILE",
-        "AWS_CONFIG_FILE",
-        "AWS_SHARED_CREDENTIALS_FILE",
-        "AWS_WEB_IDENTITY_TOKEN_FILE",
-        "AWS_ROLE_ARN",
-        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
-        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-        "KIRO_CHAT_LOG_FILE",
-    ] {
-        if !env.is_empty() {
-            command.env_remove(key);
-        }
+    set_pdeathsig(&mut command);
+    supervise(command, lock, true)
+}
+
+/// Run a CLI binary in its own user+PID namespace without AGY's mount handoff.
+pub(crate) fn run_in_pid_ns(
+    binary: &Path,
+    args: &[OsString],
+    env_set: &[(&str, OsString)],
+    env_remove: &[&str],
+    lock: File,
+) -> Result<()> {
+    let mut command = Command::new("unshare");
+    command
+        .args([
+            "--user",
+            "--map-root-user",
+            "--pid",
+            "--fork",
+            "--kill-child=SIGKILL",
+            "--",
+        ])
+        .arg(binary)
+        .args(args);
+    for key in env_remove {
+        command.env_remove(key);
     }
-    command.envs(env.iter().cloned());
-    // Preserve the foreground process group for interactive login. The PID namespace
-    // and unshare's --kill-child tear down descendants when the supervisor exits.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
+    for (key, val) in env_set {
+        command.env(key, val);
     }
+    set_pdeathsig(&mut command);
     supervise(command, lock, true)
 }
 
@@ -232,6 +251,16 @@ pub fn inside(
     );
     let mut cmd = Command::new(binary);
     disable_telemetry(&mut cmd);
+    let xdg = target.join(".xdg");
+    for (key, dir) in [
+        ("CONFIG", "config"),
+        ("DATA", "data"),
+        ("STATE", "state"),
+        ("CACHE", "cache"),
+    ] {
+        cmd.env(format!("XDG_{key}_HOME"), xdg.join(dir));
+    }
+    cmd.env("XDG_RUNTIME_DIR", xdg.join("runtime"));
     cmd.args(args)
         .env_remove("GNOME_KEYRING_CONTROL")
         .env_remove("GNOME_KEYRING_PID")
@@ -292,10 +321,14 @@ impl Drop for Scratch {
 }
 
 pub fn probe(binary: &Path) -> Result<()> {
-    probe_args(binary, &["acp", "--stdio"])
+    probe_args(
+        binary,
+        &["acp", "--stdio"],
+        &[("GEMINI_TELEMETRY_ENABLED", "false")],
+    )
 }
 
-pub(crate) fn probe_args(binary: &Path, args: &[&str]) -> Result<()> {
+pub(crate) fn probe_args(binary: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Result<()> {
     namespace_check()?;
     let scratch = Scratch::new()?;
     let mut cmd = Command::new("unshare");
@@ -316,7 +349,10 @@ pub(crate) fn probe_args(binary: &Path, args: &[&str]) -> Result<()> {
             scratch.0.join(key.to_lowercase()),
         );
     }
-    disable_telemetry(&mut cmd);
+    cmd.env("XDG_RUNTIME_DIR", scratch.0.join("runtime"));
+    for &(key, val) in extra_env {
+        cmd.env(key, val);
+    }
     // A process group lets timeout cleanup include children launched by the CLI.
     cmd.process_group(0);
     let mut child = cmd.spawn().context("could not start offline ACP probe")?;

@@ -67,17 +67,36 @@ fn telemetry_settings_and_credential_environment_are_isolated() {
         serde_json::from_slice(&fs::read(home.join(".kiro/settings/cli.json")).unwrap()).unwrap();
     assert_eq!(v["telemetry.enabled"], false);
     assert_eq!(v["chat.enableAutoAgentUpgrade"], false);
-    fs::write(h.0.join(".local/bin/kiro-cli"),"#!/bin/sh\n[ -z \"${AWS_ACCESS_KEY_ID+x}\" ] || exit 42\n[ \"$AWS_EC2_METADATA_DISABLED\" = true ] || exit 43\nprintf '%s' \"$XDG_DATA_HOME\"\n").unwrap();
+    fs::write(
+        h.0.join(".local/bin/kiro-cli"),
+        concat!(
+            "#!/bin/sh\n",
+            "[ -z \"${AWS_ACCESS_KEY_ID+x}\" ] || exit 42\n",
+            "[ \"$AWS_EC2_METADATA_DISABLED\" = true ] || exit 43\n",
+            "[ -z \"${GEMINI_TELEMETRY_ENABLED+x}\" ] || exit 44\n",
+            "[ -z \"${DBUS_SESSION_BUS_ADDRESS+x}\" ] || exit 45\n",
+            "[ -z \"${OTEL_EXPORTER_OTLP_ENDPOINT+x}\" ] || exit 46\n",
+            "printf '%s' \"$XDG_DATA_HOME\"\n",
+        ),
+    )
+    .unwrap();
     let o = Command::new(env!("CARGO_BIN_EXE_gw"))
         .args(["kiro-cli", "run", "test"])
         .env("HOME", &h.0)
         .env("AWS_ACCESS_KEY_ID", "fixture-not-real")
+        .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/host-dbus")
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", "https://otel.example")
         .output()
         .unwrap();
-    assert!(o.status.success());
+    assert!(o.status.success(), "exit {:?}", o.status.code());
     assert_eq!(
         String::from_utf8(o.stdout).unwrap(),
         home.join("data").to_str().unwrap()
+    );
+    assert!(
+        !h.0.join(".local/share/kiro-cli-profiles/mount-target")
+            .exists(),
+        "kiro-cli must not create AGY bind-mount targets"
     );
 }
 

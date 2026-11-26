@@ -4,11 +4,9 @@ use crate::agy::{
     Command,
 };
 use anyhow::{ensure, Context, Result};
+use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
-use std::{
-    path::{Path, PathBuf},
-    process::Command as Process,
-};
+use std::path::{Path, PathBuf};
 
 pub(crate) fn find_binary(home: &Path, recorded: Option<&str>) -> Result<PathBuf> {
     let paths = if let Some(p) = recorded {
@@ -39,10 +37,10 @@ pub fn run(command: Command, home: &Path) -> Result<()> {
     let mut r=match command {
         Command::Setup {ref binary} => {
             let existing = if binary.is_none() && home.join(".config/kiro-cli-profiles/profiles.json").try_exists()? { Some(Registry::open_layout(home, false, false, None, KIRO)?) } else { None };
-            let recorded = binary.as_deref().and_then(Path::to_str).or_else(|| existing.as_ref().and_then(|r| r.data["kiro_binary"].as_str()));
+            let recorded = binary.as_deref().and_then(Path::to_str).or_else(|| existing.as_ref().and_then(Registry::binary));
             let p=find_binary(home,recorded)?;
             let mut r=Registry::open_layout(home,true,true,p.to_str(),KIRO)?;
-            r.data["kiro_binary"]=serde_json::json!(p); r.save()?;
+            r.set_binary(&p)?; r.save()?;
             println!("Kiro CLI registry ready; add a fresh profile with gw kiro-cli add NAME");return Ok(());
         }
         Command::Install => anyhow::bail!("Install the official Kiro CLI using https://kiro.dev/docs/cli/installation/ then run gw kiro-cli setup; no installer was executed"),
@@ -63,21 +61,16 @@ pub fn run(command: Command, home: &Path) -> Result<()> {
         Command::Remove { profile } => r.move_profile(&profile, false),
         Command::Restore { profile } => r.move_profile(&profile, true),
         Command::Sync => {
-            find_binary(home, r.data["kiro_binary"].as_str())?;
-            for n in r.data["profiles"]
-                .as_object()
-                .unwrap()
-                .keys()
-                .cloned()
-                .collect::<Vec<_>>()
-            {
+            find_binary(home, r.binary())?;
+            let names: Vec<String> = r.data.profiles.keys().cloned().collect();
+            for n in names {
                 r.layout(&n)?;
             }
             r.save()
         }
         Command::Launcher { profile, .. } => {
             ensure!(r.state(&profile, true)?.is_dir(), "missing profile layout");
-            find_binary(home, r.data["kiro_binary"].as_str())?;
+            find_binary(home, r.binary())?;
             println!(
                 "{}",
                 serde_json::json!({"command":std::env::current_exe()?,"args":["kiro-cli","acp",profile]})
@@ -85,9 +78,13 @@ pub fn run(command: Command, home: &Path) -> Result<()> {
             Ok(())
         }
         Command::Doctor { acp } => {
-            let binary = find_binary(home, r.data["kiro_binary"].as_str())?;
+            let binary = find_binary(home, r.binary())?;
             if acp {
-                return crate::agy::launch::probe_args(&binary, &["acp"]);
+                return crate::agy::launch::probe_args(
+                    &binary,
+                    &["acp"],
+                    &[("AWS_EC2_METADATA_DISABLED", "true")],
+                );
             }
             ensure!(binary.is_file(), "missing Kiro CLI");
             r.describe(None)
@@ -102,24 +99,23 @@ fn launch(r: Registry, name: &str, args: &[std::ffi::OsString]) -> Result<()> {
     let home = r.state(name, true)?;
     ensure!(home.is_dir(), "missing profile; run gw kiro-cli sync");
     let guard = lock(&home.join(".running.lock"), false, true)?;
-    let binary = find_binary(&r.home, r.data["kiro_binary"].as_str())?;
+    let binary = find_binary(&r.home, r.binary())?;
     for dir in ["config", "data", "state", "cache", "runtime"] {
         private_dir(&home.join(dir))?;
     }
     configure(&home)?;
-    // Official CLI discovery is HOME/XDG-based. Never inherit another account's AWS auth.
-    let mut c = Process::new(binary);
-    c.args(args).env("HOME", &home);
-    for (key, dir) in [
-        ("CONFIG", "config"),
-        ("DATA", "data"),
-        ("STATE", "state"),
-        ("CACHE", "cache"),
-    ] {
-        c.env(format!("XDG_{key}_HOME"), home.join(dir));
-    }
-    c.env("XDG_RUNTIME_DIR", home.join("runtime"));
-    for key in [
+    // Official CLI discovery is HOME/XDG-based. Never inherit another account's AWS auth
+    // or host keyring/telemetry settings.
+    let env_set: Vec<(&str, OsString)> = vec![
+        ("HOME", home.as_os_str().to_owned()),
+        ("XDG_CONFIG_HOME", home.join("config").into_os_string()),
+        ("XDG_DATA_HOME", home.join("data").into_os_string()),
+        ("XDG_STATE_HOME", home.join("state").into_os_string()),
+        ("XDG_CACHE_HOME", home.join("cache").into_os_string()),
+        ("XDG_RUNTIME_DIR", home.join("runtime").into_os_string()),
+        ("AWS_EC2_METADATA_DISABLED", OsString::from("true")),
+    ];
+    let env_remove = [
         "AWS_ACCESS_KEY_ID",
         "AWS_SECRET_ACCESS_KEY",
         "AWS_SESSION_TOKEN",
@@ -132,18 +128,15 @@ fn launch(r: Registry, name: &str, args: &[std::ffi::OsString]) -> Result<()> {
         "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
         "AWS_CONTAINER_CREDENTIALS_FULL_URI",
         "KIRO_CHAT_LOG_FILE",
-    ] {
-        c.env_remove(key);
-    }
-    c.env("AWS_EC2_METADATA_DISABLED", "true");
-    let env: Vec<_> = c
-        .get_envs()
-        .filter_map(|(k, v)| v.map(|v| (k.to_owned(), v.to_owned())))
-        .collect();
-    let target = r.home.join(".local/share/kiro-cli-profiles/mount-target");
-    private_dir(&target)?;
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_HEADERS",
+        "GNOME_KEYRING_CONTROL",
+        "GNOME_KEYRING_PID",
+        "SSH_AUTH_SOCK",
+        "DBUS_SESSION_BUS_ADDRESS",
+    ];
     drop(r);
-    crate::agy::launch::isolated(&home, &target, c.get_program().as_ref(), guard, args, &env)
+    crate::agy::launch::run_in_pid_ns(&binary, args, &env_set, &env_remove, guard)
         .context("Kiro CLI launch failed")
 }
 
