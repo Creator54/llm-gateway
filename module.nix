@@ -3,27 +3,23 @@ let
   cfg = config.services.llm-gateway;
   inherit (lib) mkEnableOption mkIf mkOption types;
 
-  # Absolute state path used by the unit, the config and the key copy.
+  tomlFormat = pkgs.formats.toml { };
+
+  # Absolute state path used by the unit and the rendered config.
   stateDirPath = "/var/lib/${cfg.stateDir}";
 
   # Config is rendered from options so the key never lands in the Nix store.
-  # The API key is read from a systemd credential at start.
-  configFile = pkgs.writeText "gw-config.toml" ''
-    listen = "127.0.0.1:${toString cfg.port}"
-    api_key_file = ${builtins.toJSON "${stateDirPath}/api-key"}
-    state_dir = ${builtins.toJSON stateDirPath}
-    max_body_bytes = ${toString cfg.maxBodyBytes}
-    profile = ${builtins.toJSON cfg.profile}
-  '';
+  # The API key is read directly from the systemd credential tmpfs at start.
+  configFile = tomlFormat.generate "gw-config.toml" (lib.recursiveUpdate cfg.settings {
+    listen = "127.0.0.1:${toString cfg.port}";
+    state_dir = stateDirPath;
+    max_body_bytes = cfg.maxBodyBytes;
+    profile = cfg.profile;
+  });
 
   start = pkgs.writeShellScript "gw-start" ''
     set -eu
-    state=${lib.escapeShellArg stateDirPath}
-    # Install the client key with owner-only permissions, then hand the path to gw.
-    umask 077
-    cat "$CREDENTIALS_DIRECTORY/api-key" > "$state/api-key"
-    chmod 600 "$state/api-key"
-    exec ${cfg.package}/bin/gw serve --config ${configFile}
+    exec ${cfg.package}/bin/gw serve --config ${configFile} --api-key-file "$CREDENTIALS_DIRECTORY/api-key"
   '';
 in
 {
@@ -51,7 +47,7 @@ in
     stateDir = mkOption {
       type = types.str;
       default = "llm-gateway";
-      description = "Subdirectory under /var/lib for accounts, the usage journal and the key copy.";
+      description = "Subdirectory under /var/lib for accounts and the usage journal.";
     };
 
     maxBodyBytes = mkOption {
@@ -65,6 +61,12 @@ in
       default = "default";
       description = "`default` enables the token-efficiency edits; `parity` disables every one.";
     };
+
+    settings = mkOption {
+      type = tomlFormat.type;
+      default = { };
+      description = "Extra gw TOML configuration (e.g. combos, models, default_provider, transforms, mcp).";
+    };
   };
 
   config = mkIf cfg.enable {
@@ -74,8 +76,12 @@ in
         message = "services.llm-gateway.apiKeyFile must be an absolute path outside the Nix store.";
       }
       {
-        assertion = builtins.match "[a-zA-Z0-9_.-]+" cfg.stateDir != null;
-        message = "services.llm-gateway.stateDir must be a single directory name.";
+        assertion = builtins.match "[a-zA-Z0-9][a-zA-Z0-9_.-]*" cfg.stateDir != null;
+        message = "services.llm-gateway.stateDir must be a single directory name starting with an alphanumeric character.";
+      }
+      {
+        assertion = !(cfg.settings ? api_key_file);
+        message = "Use services.llm-gateway.apiKeyFile instead of services.llm-gateway.settings.api_key_file.";
       }
     ];
 

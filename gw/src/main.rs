@@ -123,7 +123,11 @@ enum Cmd {
     /// Restart the systemd user service
     Restart,
     /// Run the gateway
-    Serve,
+    Serve {
+        /// File holding the gateway key (overrides `api_key_file` in config; or set `GW_API_KEY_FILE`)
+        #[arg(long)]
+        api_key_file: Option<PathBuf>,
+    },
     /// Point an agent's config at this gateway
     Connect {
         #[arg(value_parser = PossibleValuesParser::new(gw::connect::AGENTS))]
@@ -308,7 +312,15 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             gw::ui::ok("restarted gw.service");
             Ok(())
         }
-        Cmd::Serve => gw::server::run(cfg).await,
+        Cmd::Serve { api_key_file } => {
+            let mut cfg = cfg;
+            if let Some(path) =
+                api_key_file.or_else(|| std::env::var_os("GW_API_KEY_FILE").map(PathBuf::from))
+            {
+                cfg.api_key_file = Some(path);
+            }
+            gw::server::run(cfg).await
+        }
         Cmd::Connect {
             agent,
             url,
