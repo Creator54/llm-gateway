@@ -940,9 +940,23 @@ async fn reply(
         .unwrap_or("application/json")
         .to_owned();
     if !status.is_success() {
+        let diagnostic_headers = if status == StatusCode::TOO_MANY_REQUESTS {
+            anthropic_limit_headers(resp.headers())
+        } else {
+            Vec::new()
+        };
+        let request_id = response_header(resp.headers(), "request-id");
         let body = read_capped(&mut resp, MAX_ERROR_BODY).await;
         let failed = failure(status, resp.headers(), &body);
-        if failed == Failure::Retryable {
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            tracing::warn!(
+                %status,
+                ?request_id,
+                error = %anthropic_error_summary(&body),
+                rate_limits = ?diagnostic_headers,
+                "anthropic upstream rate limited the request"
+            );
+        } else if failed == Failure::Retryable {
             tracing::warn!(%status, body = %String::from_utf8_lossy(&body), "anthropic upstream server error");
         }
         return Err(failed);
@@ -1132,6 +1146,46 @@ fn quota_in_body(body: &Bytes) -> bool {
 }
 
 /// A rejected 5h or 7d window means the plan allowance, not the request rate, ran out.
+/// Response headers useful for explaining a 429; never log auth or request headers.
+fn anthropic_limit_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter(|(name, _)| {
+            name.as_str().starts_with("anthropic-ratelimit-")
+                || name.as_str() == "retry-after"
+                || name.as_str() == "retry-after-ms"
+        })
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|value| (name.to_string(), value.to_owned()))
+        })
+        .collect()
+}
+
+fn response_header(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+}
+
+/// Keep only Anthropic's structured error fields, not arbitrary upstream response content.
+fn anthropic_error_summary(body: &Bytes) -> String {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return "<non-JSON error body>".into();
+    };
+    let error = &value["error"];
+    let mut fields = Map::new();
+    for key in ["type", "message", "code"] {
+        if let Some(value) = error.get(key) {
+            fields.insert(key.into(), value.clone());
+        }
+    }
+    Value::Object(fields).to_string()
+}
+
 fn quota_rejected(headers: &HeaderMap) -> bool {
     ["5h", "7d"].iter().any(|window| {
         header(
