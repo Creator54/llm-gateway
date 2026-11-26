@@ -165,14 +165,3 @@ fn configure(home: &Path) -> Result<()> {
     data["chat.enableAutoAgentUpgrade"] = serde_json::json!(false);
     atomic(&file, &data)
 }
-
-pub fn offer_setup(home: &Path, yes: bool, dry_run: bool) -> Result<()> {
-    use std::io::IsTerminal;
-    if yes || dry_run || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        return Ok(());
-    }
-    if crate::ui::confirm("Set up separate official Kiro CLI profiles?", false) {
-        run(Command::Setup { binary: None }, home)?;
-    }
-    Ok(())
-}

@@ -115,10 +115,10 @@ enum TokenCmd {
 #[derive(Subcommand)]
 enum Cmd {
     /// Manage local official Antigravity CLI profiles (independent of model routing)
-    #[command(name = "agy-cli", alias = "agy", subcommand)]
+    #[command(name = "agy-cli", alias = "agy", subcommand, hide = true)]
     Agy(gw::agy::Command),
     /// Manage isolated official Kiro CLI profiles and ACP sessions
-    #[command(name = "kiro-cli", subcommand)]
+    #[command(name = "kiro-cli", subcommand, hide = true)]
     KiroCli(gw::agy::Command),
     /// Restart the systemd user service
     Restart,
@@ -675,8 +675,6 @@ async fn setup(
     dry_run: bool,
 ) -> anyhow::Result<()> {
     let home = gw::connect::home()?;
-    gw::agy::offer_setup(&home, yes, dry_run)?;
-    gw::kiro_cli::offer_setup(&home, yes, dry_run)?;
     let url = gw::connect::default_url(cfg.listen);
     if !dry_run && gw::service::available() {
         install_service(&cfg, &home, config, yes).await?;

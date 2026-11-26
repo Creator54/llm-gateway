@@ -464,15 +464,6 @@ fn offline_probe_is_bounded_and_wrong_protocol_is_not_accepted() {
 }
 
 #[test]
-fn optional_setup_is_side_effect_free_without_terminal_or_with_flags() {
-    let h = Home::new();
-    for (yes, dry_run) in [(true, false), (false, true), (true, true), (false, false)] {
-        gw::agy::offer_setup(&h.0, yes, dry_run).unwrap();
-        assert!(!h.0.join(".config").exists());
-    }
-}
-
-#[test]
 fn removed_profile_name_can_be_reused_without_touching_archive() {
     let h = Home::new();
     h.ok(&["agy", "setup"]);
@@ -766,7 +757,9 @@ fn canonical_cli_name_and_legacy_alias_share_registry() {
     h.ok(&["agy-cli", "add", "test"]);
     h.ok(&["agy", "status", "test"]);
     let help = h.ok(&["--help"]);
-    assert!(String::from_utf8_lossy(&help.stdout).contains("agy-cli"));
+    let help = String::from_utf8_lossy(&help.stdout);
+    assert!(!help.contains("agy-cli"));
+    assert!(!help.contains("kiro-cli"));
     for cmd in ["agy-cli", "agy"] {
         let o = h.ok(&[cmd, "launcher", "test", "--json"]);
         let v: Value = serde_json::from_slice(&o.stdout).unwrap();

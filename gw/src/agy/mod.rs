@@ -209,24 +209,3 @@ pub(crate) fn find_binary(home: &Path, recorded: Option<&str>) -> Result<PathBuf
         "official AGY executable unavailable; install with gw agy-cli install if needed, then explicitly select it with gw agy-cli setup --binary PATH"
     )
 }
-
-pub fn offer_setup(home: &Path, yes: bool, dry_run: bool) -> Result<()> {
-    use std::io::IsTerminal;
-    if yes || dry_run || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        return Ok(());
-    }
-    if !crate::ui::confirm("Set up the official Antigravity CLI profiles too?", false) {
-        return Ok(());
-    }
-    if find_binary(home, None).is_err() {
-        setup::install(home)?;
-        if find_binary(home, None).is_err() {
-            println!("AGY installation skipped; continuing model gateway setup");
-            return Ok(());
-        }
-    }
-    run(Command::Setup { binary: None }, home)
-        .context("AGY setup failed; model gateway settings were not changed")?;
-    println!("Use gw agy-cli list, gw agy-cli add NAME, then gw agy-cli launcher NAME --json for local ACP registration. AGY setup is independent of the model gateway setup that follows.");
-    Ok(())
-}
