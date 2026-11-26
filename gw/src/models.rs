@@ -132,6 +132,98 @@ pub fn with_builtins(entries: impl IntoIterator<Item = Entry>, combos: &[String]
     all
 }
 
+/// Reasoning-effort mapping supported by an upstream for a model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reasoning {
+    /// Standard low/medium/high tiers (`xhigh` and `max` clamp to `high`).
+    Standard,
+    /// OpenAI tiers (`xhigh` passes through as `xhigh`).
+    OpenAi,
+}
+
+/// Capabilities inferred from a routed `provider/model` id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capabilities {
+    pub vision: bool,
+    pub reasoning: Option<Reasoning>,
+    /// Conservative `(context_window, max_output_tokens)` when above 128k/16k defaults.
+    pub limits: Option<(u64, u64)>,
+    pub prompt_cache_key: bool,
+}
+
+fn starts_with_any(s: &str, prefixes: &[&str]) -> bool {
+    prefixes.iter().any(|p| s.starts_with(p))
+}
+
+/// Infer vision, reasoning, context/output limits, and cache-key compatibility for `id`.
+pub fn capabilities(id: &str) -> Capabilities {
+    let Some((provider, model)) = id.split_once('/') else {
+        return Capabilities {
+            vision: false,
+            reasoning: None,
+            limits: None,
+            prompt_cache_key: true,
+        };
+    };
+    let is_audio_or_embed = model.contains("tts") || model.contains("embedding");
+    let is_non_chat = is_audio_or_embed || model.contains("image");
+    let is_openai_next = starts_with_any(model, &["gpt-5", "gpt-6"]);
+
+    let vision = match provider {
+        "combo" => true,
+        "anthropic" | "openai" | "openai-api" | "antigravity" | "gemini-api" => {
+            !is_audio_or_embed
+                && !model.contains("gpt-oss")
+                && starts_with_any(model, &["claude", "gpt-", "o3", "o4", "gemini"])
+        }
+        _ => false,
+    };
+
+    let reasoning = if is_non_chat {
+        None
+    } else {
+        match provider {
+            "combo" => Some(Reasoning::Standard),
+            "openai" | "openai-api" if is_openai_next || starts_with_any(model, &["o3", "o4"]) => {
+                Some(Reasoning::OpenAi)
+            }
+            "antigravity" if starts_with_any(model, &["claude", "gemini", "gpt-oss"]) => {
+                Some(Reasoning::Standard)
+            }
+            "command-code" | "kiro" => {
+                let lower = model.to_lowercase();
+                const REASONING_FAMILIES: &[&str] = &[
+                    "claude", "gpt-5", "gpt-6", "gemini-3", "gemini-4", "deepseek", "glm-5",
+                    "qwen3", "kimi", "minimax", "grok-4", "step-", "mimo-",
+                ];
+                REASONING_FAMILIES
+                    .iter()
+                    .any(|needle| lower.contains(needle))
+                    .then_some(Reasoning::Standard)
+            }
+            _ => None,
+        }
+    };
+
+    let limits = match provider {
+        "anthropic" => Some((200_000, 32_768)),
+        "gemini-api"
+            if !is_non_chat && starts_with_any(model, &["gemini-2.5", "gemini-3", "gemini-4"]) =>
+        {
+            Some((1_000_000, 65_536))
+        }
+        "openai" | "openai-api" if is_openai_next => Some((272_000, 32_768)),
+        _ => None,
+    };
+
+    Capabilities {
+        vision,
+        reasoning,
+        limits,
+        prompt_cache_key: provider != "opencode",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -326,6 +326,16 @@ impl Agent {
                         "providers.gw.api".into(),
                         Scalar::Str("openai-completions".into()),
                     ),
+                    (
+                        "providers.gw.compat".into(),
+                        Scalar::Json(serde_json::json!({
+                            "supportsStore": false,
+                            "supportsDeveloperRole": false,
+                            "supportsReasoningEffort": true,
+                            "maxTokensField": "max_completion_tokens",
+                            "promptCacheKeyMode": "enabled"
+                        })),
+                    ),
                 ]
                 .into_iter()
                 .chain(model_list("providers.gw.models", &opts.models, pi_model))
@@ -401,33 +411,45 @@ impl Agent {
     }
 }
 
-/// pi treats a model with no `input` as text-only and drops images before sending, so
-/// say which ids take them.
+/// Build a pi model entry with image, reasoning, context, and compat metadata so pi
+/// enables vision, sends `reasoning_effort`, and sizes compaction accurately.
 fn pi_model(id: &str) -> serde_json::Value {
-    if sees_images(id) {
-        serde_json::json!({ "id": id, "input": ["text", "image"] })
-    } else {
-        serde_json::json!({ "id": id })
+    let caps = crate::models::capabilities(id);
+    let mut entry = serde_json::Map::new();
+    entry.insert("id".into(), serde_json::json!(id));
+    if caps.vision {
+        entry.insert("input".into(), serde_json::json!(["text", "image"]));
     }
-}
-
-/// Whether `id` names a model that accepts images: Claude, GPT, o-series and Gemini on
-/// the providers that pass images through unchanged, and every combo (each one's first
-/// targets are such models).
-fn sees_images(id: &str) -> bool {
-    let Some((provider, model)) = id.split_once('/') else {
-        return false;
-    };
-    match provider {
-        "combo" => true,
-        "anthropic" | "openai" | "openai-api" | "antigravity" => {
-            !model.contains("gpt-oss")
-                && ["claude", "gpt-", "o3", "o4", "gemini"]
-                    .iter()
-                    .any(|family| model.starts_with(family))
-        }
-        _ => false,
+    if let Some(reasoning) = caps.reasoning {
+        let xhigh = match reasoning {
+            crate::models::Reasoning::Standard => "high",
+            crate::models::Reasoning::OpenAi => "xhigh",
+        };
+        entry.insert("reasoning".into(), serde_json::json!(true));
+        entry.insert(
+            "thinkingLevelMap".into(),
+            serde_json::json!({
+                "off": null,
+                "minimal": "low",
+                "low": "low",
+                "medium": "medium",
+                "high": "high",
+                "xhigh": xhigh,
+                "max": "high"
+            }),
+        );
     }
+    if let Some((ctx, max_tokens)) = caps.limits {
+        entry.insert("contextWindow".into(), serde_json::json!(ctx));
+        entry.insert("maxTokens".into(), serde_json::json!(max_tokens));
+    }
+    if !caps.prompt_cache_key {
+        entry.insert(
+            "compat".into(),
+            serde_json::json!({ "promptCacheKeyMode": "disabled" }),
+        );
+    }
+    serde_json::Value::Object(entry)
 }
 
 /// The `models` change for an agent; none when the gateway lists no models.
@@ -1299,6 +1321,7 @@ mod tests {
             "openai/gpt-6.1-sol",
             "openai-api/o3",
             "antigravity/gemini-3.8-flash",
+            "gemini-api/gemini-4-neon",
             "combo/failover",
         ] {
             assert_eq!(
@@ -1307,9 +1330,45 @@ mod tests {
                 "{id}"
             );
         }
-        for id in ["antigravity/gpt-oss-120b-medium", "kiro/glm-5", "auto"] {
+        for id in [
+            "antigravity/gpt-oss-120b-medium",
+            "gemini-api/gemini-embedding-001",
+            "kiro/glm-5",
+            "auto",
+        ] {
             assert!(pi_model(id).get("input").is_none(), "{id}");
         }
+    }
+
+    #[test]
+    fn pi_sets_reasoning_limits_and_opencode_compat() {
+        let combo = pi_model("combo/failover");
+        assert_eq!(combo["reasoning"], serde_json::json!(true));
+        assert_eq!(
+            combo["thinkingLevelMap"]["medium"],
+            serde_json::json!("medium")
+        );
+        assert_eq!(
+            combo["thinkingLevelMap"]["xhigh"],
+            serde_json::json!("high")
+        );
+        assert!(combo.get("contextWindow").is_none());
+
+        let gemini = pi_model("gemini-api/gemini-4-neon");
+        assert_eq!(gemini["contextWindow"], serde_json::json!(1_000_000));
+        assert_eq!(gemini["maxTokens"], serde_json::json!(65_536));
+        assert!(gemini.get("reasoning").is_none());
+
+        let claude = pi_model("anthropic/claude-sonnet-5-5");
+        assert_eq!(claude["contextWindow"], serde_json::json!(200_000));
+        assert_eq!(claude["maxTokens"], serde_json::json!(32_768));
+
+        let opencode = pi_model("opencode/deepseek-v4.1-flash-free");
+        assert_eq!(
+            opencode["compat"]["promptCacheKeyMode"],
+            serde_json::json!("disabled")
+        );
+        assert!(opencode.get("reasoning").is_none());
     }
 
     #[test]
