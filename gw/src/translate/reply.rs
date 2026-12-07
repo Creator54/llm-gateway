@@ -44,10 +44,10 @@ pub fn responses_reply_to_chat(response: &Value, requested_model: &str) -> Resul
             _ => {}
         }
     }
-    let finish = if !calls.is_empty() {
-        "tool_calls"
-    } else if object.get("status").and_then(Value::as_str) == Some("incomplete") {
+    let finish = if object.get("status").and_then(Value::as_str) == Some("incomplete") {
         "length"
+    } else if !calls.is_empty() {
+        "tool_calls"
     } else {
         "stop"
     };
@@ -296,6 +296,31 @@ mod tests {
                 .status,
             502
         );
+    }
+
+    #[test]
+    fn incomplete_tool_response_reports_length() {
+        let chat = responses_reply_to_chat(&json!({
+            "status": "incomplete",
+            "output": [{"type":"function_call", "call_id":"call_1", "name":"read", "arguments":"{\"path\":"}]
+        }), "m").unwrap();
+        assert_eq!(chat["choices"][0]["finish_reason"], "length");
+        assert_eq!(
+            chat["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            "{\"path\":"
+        );
+    }
+
+    #[test]
+    fn truncated_chat_tool_response_reports_max_tokens() {
+        let messages = chat_to_messages(
+            &json!({"choices":[{"message":{"tool_calls":[{
+            "id":"call_1", "function":{"name":"read", "arguments":"{"}
+        }]}, "finish_reason":"length"}]}),
+            "m",
+        )
+        .unwrap();
+        assert_eq!(messages["stop_reason"], "max_tokens");
     }
 
     #[test]

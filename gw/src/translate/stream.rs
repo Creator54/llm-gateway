@@ -172,10 +172,10 @@ impl ChatStream {
             }
             kind @ ("response.completed" | "response.incomplete") => {
                 out.extend(self.open());
-                let finish = if !self.calls.is_empty() {
-                    "tool_calls"
-                } else if kind == "response.incomplete" {
+                let finish = if kind == "response.incomplete" {
                     "length"
+                } else if !self.calls.is_empty() {
+                    "tool_calls"
                 } else {
                     "stop"
                 };
@@ -734,6 +734,30 @@ mod tests {
 
     fn text(bytes: Vec<u8>) -> String {
         String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn incomplete_tool_stream_reports_length() {
+        let mut stream = ChatStream::new("m", false);
+        stream.push_event(r#"{"type":"response.output_item.added","item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"read"}}"#);
+        stream.push_event(
+            r#"{"type":"response.function_call_arguments.delta","item_id":"fc_1","delta":"{"}"#,
+        );
+        let out = text(
+            stream
+                .push_event(r#"{"type":"response.incomplete","response":{"status":"incomplete"}}"#),
+        );
+        assert!(out.contains(r#""finish_reason":"length""#), "{out}");
+        assert!(!out.contains(r#""finish_reason":"tool_calls""#));
+    }
+
+    #[test]
+    fn truncated_chat_tool_stream_reports_max_tokens() {
+        let mut stream = MessagesStream::new("msg_test", "m");
+        stream.push_chunk(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read","arguments":"{"}}]},"finish_reason":null}]}"#);
+        stream.push_chunk(r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#);
+        let out = text(stream.finish());
+        assert!(out.contains(r#""stop_reason":"max_tokens""#), "{out}");
     }
 
     #[test]

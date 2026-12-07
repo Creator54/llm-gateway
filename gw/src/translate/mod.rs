@@ -182,7 +182,7 @@ fn messages_usage(usage: &Value) -> Value {
 
 /// Anthropic stop reason for a Chat `finish_reason`.
 fn stop_reason(finish: Option<&str>, has_tool_calls: bool) -> &'static str {
-    if has_tool_calls {
+    if has_tool_calls && finish != Some("length") {
         return "tool_use";
     }
     match finish {
