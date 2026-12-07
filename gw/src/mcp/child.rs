@@ -3,7 +3,7 @@
 use super::Server;
 use anyhow::{bail, Context};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -112,20 +112,33 @@ impl Child {
     pub async fn tools(&self) -> anyhow::Result<Vec<Value>> {
         let mut tools = Vec::new();
         let mut cursor: Option<String> = None;
-        loop {
+        let mut seen = HashSet::new();
+        let deadline = tokio::time::Instant::now() + SETUP_TIMEOUT;
+        for _ in 0..100 {
             let params = match &cursor {
                 Some(c) => json!({ "cursor": c }),
                 None => json!({}),
             };
-            let page = self.request("tools/list", params, SETUP_TIMEOUT).await?;
+            let page = tokio::time::timeout_at(
+                deadline,
+                self.request("tools/list", params, SETUP_TIMEOUT),
+            )
+            .await
+            .context("tool discovery deadline exceeded")??;
             tools.extend(page["tools"].as_array().cloned().unwrap_or_default());
+            anyhow::ensure!(tools.len() <= 10_000, "tool discovery limit exceeded");
             match page["nextCursor"].as_str() {
-                Some(next) if !next.is_empty() && tools.len() < 10_000 => {
-                    cursor = Some(next.to_owned())
+                Some(next) if !next.is_empty() => {
+                    anyhow::ensure!(
+                        seen.insert(next.to_owned()),
+                        "repeated tool discovery cursor"
+                    );
+                    cursor = Some(next.to_owned());
                 }
                 _ => return Ok(tools),
             }
         }
+        bail!("tool discovery page limit exceeded")
     }
 
     /// Send one request and wait for its result (or its JSON-RPC error as `Err`).
@@ -224,4 +237,46 @@ async fn read_replies(
     }
     // stdout closed: fail everything still waiting.
     pending.lock().unwrap().clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn discovery_rejects_repeating_and_unbounded_cursors() {
+        for repeat in [true, false] {
+            let script = format!(
+                r#"
+import sys,json
+n=0
+for line in sys.stdin:
+ q=json.loads(line)
+ if 'id' not in q: continue
+ if q['method']=='initialize': r={{'protocolVersion':'2025-06-18','capabilities':{{}}}}
+ else:
+  n+=1
+  r={{'tools':[], 'nextCursor': 'same' if {repeat} else str(n)}}
+ print(json.dumps({{'jsonrpc':'2.0','id':q['id'],'result':r}}),flush=True)
+"#,
+                repeat = if repeat { "True" } else { "False" }
+            );
+            let server = Server {
+                command: "python3".into(),
+                args: vec!["-c".into(), script],
+                ..Server::default()
+            };
+            let child = Child::start("pagination", &server).await.unwrap();
+            let error = tokio::time::timeout(Duration::from_secs(5), child.tools())
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(if repeat { "repeated" } else { "page limit" }),
+                "{error}"
+            );
+        }
+    }
 }

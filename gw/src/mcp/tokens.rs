@@ -24,6 +24,29 @@ fn save(state_dir: &Path, tokens: &BTreeMap<String, String>) -> anyhow::Result<(
     crate::creds::write_private(&path(state_dir), &serde_json::to_vec_pretty(tokens)?)
 }
 
+// Lock a stable inode, not the token file which atomic saves replace.
+fn mutation_lock(state_dir: &Path) -> anyhow::Result<std::fs::File> {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    std::fs::create_dir_all(state_dir)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(state_dir.join(".mcp-tokens.lock"))?;
+    loop {
+        // SAFETY: the owned file keeps the descriptor valid until the lock is released.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(file);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error.into());
+        }
+    }
+}
+
 pub fn hash(token: &str) -> String {
     Sha256::digest(token.as_bytes())
         .iter()
@@ -40,6 +63,7 @@ pub fn issue(state_dir: &Path, agent: &str) -> anyhow::Result<String> {
         "gwm_{}",
         crate::login::pkce::b64url(&crate::login::pkce::random_bytes(32)?)
     );
+    let _lock = mutation_lock(state_dir)?;
     let mut tokens = load(state_dir)?;
     tokens.insert(agent.to_owned(), hash(&token));
     save(state_dir, &tokens)?;
@@ -47,6 +71,7 @@ pub fn issue(state_dir: &Path, agent: &str) -> anyhow::Result<String> {
 }
 
 pub fn revoke(state_dir: &Path, agent: &str) -> anyhow::Result<()> {
+    let _lock = mutation_lock(state_dir)?;
     let mut tokens = load(state_dir)?;
     if tokens.remove(agent).is_none() {
         anyhow::bail!("no MCP token for `{agent}`");
@@ -72,6 +97,29 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn concurrent_updates_preserve_other_agents() {
+        let dir = std::env::temp_dir().join(format!("gw-mcp-token-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        issue(&dir, "revoked").unwrap();
+        let barrier = std::sync::Barrier::new(17);
+        std::thread::scope(|scope| {
+            for n in 0..16 {
+                let (dir, barrier) = (&dir, &barrier);
+                scope.spawn(move || {
+                    barrier.wait();
+                    issue(dir, &format!("agent-{n}")).unwrap();
+                });
+            }
+            barrier.wait();
+            revoke(&dir, "revoked").unwrap();
+        });
+        let tokens = load(&dir).unwrap();
+        assert_eq!(tokens.len(), 16);
+        assert!(!tokens.contains_key("revoked"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn issue_verify_rotate_revoke() {
