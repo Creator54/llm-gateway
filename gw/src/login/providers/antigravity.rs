@@ -191,7 +191,7 @@ async fn token_request(
     let (status, body) = post_form(http, url, params).await?;
     if !(200..300).contains(&status) {
         // Status only: the body can carry grant and account details.
-        return Err(anyhow!("Antigravity token request failed: {status}"));
+        return Err(super::token_failure("Antigravity", status, &body));
     }
     Ok(body)
 }

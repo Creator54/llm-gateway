@@ -118,7 +118,7 @@ pub async fn refresh(
     )
     .await?;
     if !(200..300).contains(&status) {
-        return Err(failure("refresh", status));
+        return Err(super::token_failure("ChatGPT", status, &body));
     }
     tokens(&body)
 }

@@ -197,11 +197,7 @@ pub async fn refresh(
     let status = response.status().as_u16();
     let body = json_body(response).await;
     if !(200..300).contains(&status) {
-        let code = ["error", "code", "__type", "message"]
-            .iter()
-            .find_map(|key| body.get(key).and_then(Value::as_str))
-            .unwrap_or("no error code");
-        return Err(anyhow!("Kiro token refresh failed: HTTP {status} ({code})"));
+        return Err(super::token_failure("Kiro", status, &body));
     }
     let access = field(&body, "accessToken")
         .ok_or_else(|| anyhow!("Kiro refresh returned no accessToken"))?;

@@ -172,6 +172,17 @@ impl fmt::Debug for RedactedAccount<'_> {
     }
 }
 
+/// Only definitive credential rejection should permanently disable an account.
+#[derive(Debug)]
+pub struct RefreshRejected;
+
+impl fmt::Display for RefreshRejected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("refresh credentials rejected; log in again")
+    }
+}
+impl std::error::Error for RefreshRejected {}
+
 /// Refreshes one OAuth credential. Provider-specific HTTP lives behind this trait.
 pub trait Refresher: Send + Sync {
     fn refresh<'a>(&'a self, cred: &'a OAuthCred) -> BoxFuture<'a, anyhow::Result<OAuthCred>>;
@@ -194,6 +205,7 @@ struct State {
     accounts: Vec<Entry>,
     /// One lock per known account, so concurrent requests cannot refresh the same token twice.
     locks: HashMap<(String, String), Arc<AsyncMutex<()>>>,
+    refresh_retry_after: HashMap<(String, String), std::time::Instant>,
 }
 
 /// Credentials held in memory; every mutation is kept until `save`.
@@ -260,6 +272,7 @@ impl Store {
             state: RwLock::new(State {
                 accounts: file.accounts,
                 locks: HashMap::new(),
+                refresh_retry_after: HashMap::new(),
             }),
         })
     }
@@ -299,6 +312,9 @@ impl Store {
     /// Insert or replace by `(provider, id)`.
     pub fn upsert(&self, entry: Entry) {
         let mut state = self.write();
+        state
+            .refresh_retry_after
+            .remove(&(entry.provider.clone(), entry.id.clone()));
         match state
             .accounts
             .iter_mut()
@@ -318,7 +334,9 @@ impl Store {
             .retain(|e| !(e.provider == provider && e.id == id));
         let removed = state.accounts.len() != before;
         if removed {
-            state.locks.remove(&(provider.to_string(), id.to_string()));
+            let key = (provider.to_string(), id.to_string());
+            state.locks.remove(&key);
+            state.refresh_retry_after.remove(&key);
         }
         removed
     }
@@ -418,8 +436,8 @@ impl Store {
     ///
     /// Returns `None` when the account is absent or still fresh. Due-ness is rechecked
     /// after taking the lock, so a task that waited behind another refresh makes no
-    /// second HTTP call. A failed refresh marks the entry `needs_reauth`, saves, and
-    /// returns the error; the next request then skips it instead of retrying.
+    /// second HTTP call. Only definitive credential rejection marks `needs_reauth`.
+    /// Other failures return an error without permanently disabling the account.
     pub async fn refresh_if_due(
         &self,
         refresher: &dyn Refresher,
@@ -438,6 +456,15 @@ impl Store {
         if !self.is_due(provider, id, now_unix, skew_secs) {
             return Ok(None);
         }
+        let key = (provider.to_owned(), id.to_owned());
+        anyhow::ensure!(
+            !self
+                .read()
+                .refresh_retry_after
+                .get(&key)
+                .is_some_and(|until| *until > std::time::Instant::now()),
+            "token refresh temporarily unavailable; retry after cooldown"
+        );
         let Some(entry) = self.get(provider, id) else {
             return Ok(None);
         };
@@ -454,8 +481,14 @@ impl Store {
                 self.save()?;
                 Ok(Some(updated))
             }
-            // The endpoint never answered: keep the account and try again next request.
-            Err(err) if unreachable(&err) => Err(err),
+            // Bound retry pressure without persisting a transient outage as revoked credentials.
+            Err(err) if err.downcast_ref::<RefreshRejected>().is_none() => {
+                self.write().refresh_retry_after.insert(
+                    key,
+                    std::time::Instant::now() + std::time::Duration::from_secs(30),
+                );
+                Err(err)
+            }
             Err(err) => {
                 let mut failed = entry;
                 failed.needs_reauth = true;
@@ -527,15 +560,6 @@ fn warn_loose_dir(dir: &Path) {
 }
 
 /// First 200 chars of a refresh error; the refresher must keep tokens out of its message.
-/// A transport failure (DNS, connect, timeout) rather than a refused refresh.
-fn unreachable(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        cause.downcast_ref::<reqwest::Error>().is_some_and(|e| {
-            e.status().is_none() && (e.is_connect() || e.is_timeout() || e.is_request())
-        })
-    })
-}
-
 fn brief(err: &anyhow::Error) -> String {
     err.to_string().chars().take(200).collect()
 }
@@ -997,7 +1021,7 @@ mod tests {
         fn refresh<'a>(&'a self, _cred: &'a OAuthCred) -> BoxFuture<'a, anyhow::Result<OAuthCred>> {
             Box::pin(async move {
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                Err(anyhow::anyhow!("invalid_grant: refresh rejected"))
+                Err(anyhow::Error::new(RefreshRejected).context("invalid_grant: refresh rejected"))
             })
         }
     }
@@ -1096,6 +1120,40 @@ mod tests {
             .unwrap()
             .is_none());
         assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn transient_refresh_has_bounded_retry_cooldown() {
+        struct TemporaryFailure(AtomicUsize);
+        impl Refresher for TemporaryFailure {
+            fn refresh<'a>(&'a self, _: &'a OAuthCred) -> BoxFuture<'a, anyhow::Result<OAuthCred>> {
+                Box::pin(async move {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    Err(anyhow::anyhow!("temporary token service error"))
+                })
+            }
+        }
+        let dir = TempDir::new("refresh-cooldown");
+        let store = Store::load(&dir.0).unwrap();
+        store.upsert(oauth_entry("anthropic", "a1", 1_000));
+        let refresher = TemporaryFailure(AtomicUsize::new(0));
+        for _ in 0..3 {
+            assert!(store
+                .refresh_if_due(&refresher, "anthropic", "a1", 900, DEFAULT_SKEW_SECS)
+                .await
+                .is_err());
+        }
+        assert_eq!(refresher.0.load(Ordering::SeqCst), 1);
+        assert!(!store.get("anthropic", "a1").unwrap().needs_reauth);
+        store
+            .write()
+            .refresh_retry_after
+            .insert(("anthropic".into(), "a1".into()), std::time::Instant::now());
+        assert!(store
+            .refresh_if_due(&refresher, "anthropic", "a1", 900, DEFAULT_SKEW_SECS)
+            .await
+            .is_err());
+        assert_eq!(refresher.0.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

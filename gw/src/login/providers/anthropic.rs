@@ -88,11 +88,7 @@ fn tokens(body: &Value, refresh_fallback: Option<&str>) -> Result<Tokens> {
 async fn post(http: &reqwest::Client, url: &str, body: Value) -> Result<Value> {
     let (status, payload) = post_json(http, url, &body).await?;
     if !(200..300).contains(&status) {
-        let detail = payload
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("request failed");
-        return Err(anyhow!("Anthropic OAuth HTTP {status}: {detail}"));
+        return Err(super::token_failure("Anthropic", status, &payload));
     }
     Ok(payload)
 }

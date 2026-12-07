@@ -18,6 +18,56 @@ use super::{callback, ui, Credential, Options, Tokens};
 /// Provider HTTP calls are bounded; a hung connection must not hold the login slot.
 const TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Preserve auth rejection as a typed error; never copy a token endpoint body into logs.
+fn token_failure(provider: &str, status: u16, body: &Value) -> anyhow::Error {
+    let code = body
+        .get("error")
+        .and_then(Value::as_str)
+        .or_else(|| body.pointer("/error/code").and_then(Value::as_str))
+        .or_else(|| body.get("code").and_then(Value::as_str))
+        .or_else(|| body.get("__type").and_then(Value::as_str));
+    let rejected = matches!(status, 400 | 401 | 403)
+        && matches!(
+            code,
+            Some(
+                "invalid_grant"
+                    | "invalid_token"
+                    | "InvalidGrantException"
+                    | "InvalidTokenException"
+                    | "UnauthorizedException"
+            )
+        );
+    let detail = format!("{provider} token endpoint HTTP {status}");
+    if rejected {
+        anyhow::Error::new(crate::creds::RefreshRejected).context(detail)
+    } else {
+        anyhow!(detail)
+    }
+}
+
+#[cfg(test)]
+mod refresh_failure_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_definitive_auth_codes_disable_credentials_and_bodies_stay_private() {
+        for body in [
+            json!({"error":"invalid_grant"}),
+            json!({"error":{"code":"invalid_token"}}),
+            json!({"code":"InvalidGrantException"}),
+            json!({"__type":"UnauthorizedException"}),
+        ] {
+            assert!(token_failure("test", 400, &body).is::<crate::creds::RefreshRejected>());
+            assert!(!token_failure("test", 503, &body).is::<crate::creds::RefreshRejected>());
+        }
+        let body = json!({"error":"untrusted-secret-value", "message":"untrusted-secret-value"});
+        let error = token_failure("test", 401, &body);
+        assert!(!error.is::<crate::creds::RefreshRejected>());
+        assert!(!format!("{error:#}").contains("untrusted-secret-value"));
+    }
+}
+
 /// Percent-encode one component the way `URLSearchParams` does.
 pub fn encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());

@@ -181,6 +181,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refresh_status_preserves_accounts_except_definitive_rejection() {
+        use crate::creds::{Entry, Secret, Store};
+        for provider in ["anthropic", "openai", "antigravity", "kiro"] {
+            for status in [429, 503, 200, 400] {
+                let app = Router::new().route(
+                    "/token",
+                    post(move || async move {
+                        (
+                            axum::http::StatusCode::from_u16(status).unwrap(),
+                            axum::Json(if status == 400 {
+                                json!({"error":"invalid_grant"})
+                            } else {
+                                json!({})
+                            }),
+                        )
+                    }),
+                );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}/token", listener.local_addr().unwrap());
+                let task = tokio::spawn(async move {
+                    axum::serve(listener, app).await.unwrap();
+                });
+                let dir = std::env::temp_dir().join(format!(
+                    "gw-refresh-status-{provider}-{status}-{}",
+                    std::process::id()
+                ));
+                let _ = std::fs::remove_dir_all(&dir);
+                let store = Store::load(&dir).unwrap();
+                store.upsert(Entry {
+                    provider: provider.into(),
+                    id: "test".into(),
+                    credential: Secret::OAuth(cred("fake-refresh")),
+                    label: None,
+                    paused: false,
+                    needs_reauth: false,
+                    last_error: None,
+                    disabled_until: None,
+                });
+                let refresher = TokenRefresher::new(provider).with_endpoints(Endpoints {
+                    token_url: Some(url),
+                    ..Endpoints::default()
+                });
+                assert!(store
+                    .refresh_if_due(&refresher, provider, "test", now_secs(), 300)
+                    .await
+                    .is_err());
+                assert_eq!(
+                    store.get(provider, "test").unwrap().needs_reauth,
+                    status == 400,
+                    "{provider}: {status}"
+                );
+                store.save().unwrap();
+                assert_eq!(
+                    Store::load(&dir)
+                        .unwrap()
+                        .get(provider, "test")
+                        .unwrap()
+                        .needs_reauth,
+                    status == 400
+                );
+                task.abort();
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn command_code_keys_never_expire() {
         let refresher = TokenRefresher::new("command-code");
         let tokens = refresher.refresh_tokens(&cred("k")).await.unwrap();

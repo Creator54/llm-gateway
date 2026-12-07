@@ -966,8 +966,14 @@ impl Gateway {
                 continue;
             };
             if let Err(e) = self.refresh(&creds, &target.provider, &id).await {
-                tracing::warn!(provider = %target.provider, account = %id, error = %e, "token refresh failed; log in again");
-                last = Some(provider::Failure::Auth);
+                tracing::warn!(provider = %target.provider, account = %id, error = %e, "token refresh failed");
+                last = Some(
+                    if e.downcast_ref::<crate::creds::RefreshRejected>().is_some() {
+                        provider::Failure::Auth
+                    } else {
+                        provider::Failure::Retryable
+                    },
+                );
                 tried.push((target.provider.clone(), id));
                 continue;
             }
