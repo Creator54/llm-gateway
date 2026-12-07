@@ -149,7 +149,7 @@ async fn fetch(cfg: &Config) -> anyhow::Result<(Vec<Window>, Vec<Failure>)> {
                         account: name.clone(),
                         name: window,
                         used_percent: used,
-                        resets_at: resets_in.map(|secs| now + secs),
+                        resets_at: resets_in.and_then(|secs| reset_time(now, secs)),
                     }))
                 }
                 Err(e) => failures.push(Failure {
@@ -161,6 +161,11 @@ async fn fetch(cfg: &Config) -> anyhow::Result<(Vec<Window>, Vec<Failure>)> {
         }
     }
     Ok((windows, failures))
+}
+
+// An unrepresentable provider reset is unknown, not a reset in the past.
+fn reset_time(now: u64, seconds: u64) -> Option<u64> {
+    now.checked_add(seconds)
 }
 
 type Found = Vec<(String, f64, Option<u64>)>;
@@ -383,6 +388,14 @@ pub fn duration(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_reset_duration_is_unknown() {
+        assert_eq!(reset_time(100, u64::MAX), None);
+        assert_eq!(reset_time(100, 60), Some(160));
+        assert_eq!(reset_time(100, 0), Some(100));
+        assert_eq!(reset_time(100, u64::MAX - 100), Some(u64::MAX));
+    }
 
     #[test]
     fn parses_utc_timestamps_with_and_without_fraction() {
