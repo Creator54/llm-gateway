@@ -34,6 +34,61 @@ type FailoverKey = (String, String, String);
 type TransformKey = (String, String);
 type CoolingKey = (String, String);
 
+// A borrowed tuple view keeps BTreeMap's lexicographic order without allocating strings.
+trait Labels<const N: usize> {
+    fn labels(&self) -> [&str; N];
+}
+impl<const N: usize> Labels<N> for [&str; N] {
+    fn labels(&self) -> [&str; N] {
+        *self
+    }
+}
+impl<const N: usize> PartialEq for dyn Labels<N> + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.labels() == other.labels()
+    }
+}
+impl<const N: usize> Eq for dyn Labels<N> + '_ {}
+impl<const N: usize> PartialOrd for dyn Labels<N> + '_ {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl<const N: usize> Ord for dyn Labels<N> + '_ {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.labels().cmp(&other.labels())
+    }
+}
+macro_rules! borrowed_labels {
+    ($n:literal, $ty:ty, $($index:tt),+) => {
+        impl Labels<$n> for $ty {
+            fn labels(&self) -> [&str; $n] { [$(&self.$index),+] }
+        }
+        impl<'a> std::borrow::Borrow<dyn Labels<$n> + 'a> for $ty {
+            fn borrow(&self) -> &(dyn Labels<$n> + 'a) { self }
+        }
+    };
+}
+borrowed_labels!(2, (String, String), 0, 1);
+borrowed_labels!(3, (String, String, String), 0, 1, 2);
+borrowed_labels!(4, (String, String, String, String), 0, 1, 2, 3);
+
+fn increment_existing<K, const N: usize>(
+    map: &Mutex<BTreeMap<K, u64>>,
+    labels: [&str; N],
+    n: u64,
+) -> bool
+where
+    for<'a> K: Ord + std::borrow::Borrow<dyn Labels<N> + 'a>,
+{
+    if let Some(value) = lock(map).get_mut(&labels as &dyn Labels<N>) {
+        *value = value.saturating_add(n);
+        true
+    } else {
+        false
+    }
+}
+
 /// Token counts split by direction, as providers report them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TokenKind {
@@ -148,6 +203,9 @@ impl Metrics {
     /// Count one finished request. `status` is a class: `2xx`, `4xx`, `429`,
     /// `5xx` or `error`.
     pub fn request(&self, provider: &str, model: &str, account: &str, status: &str) {
+        if increment_existing(&self.requests, [provider, model, account, status], 1) {
+            return;
+        }
         let key = (s(provider), s(model), s(account), s(status));
         let fold = |k: &RequestKey| (other(), other(), other(), k.3.clone());
         self.bump(&self.requests, key, fold);
@@ -155,6 +213,9 @@ impl Metrics {
 
     /// Add token counts for one request.
     pub fn tokens(&self, provider: &str, model: &str, kind: TokenKind, n: u64) {
+        if increment_existing(&self.tokens, [provider, model, kind.as_str()], n) {
+            return;
+        }
         let key = (s(provider), s(model), s(kind.as_str()));
         let fold = |k: &TokenKey| (other(), other(), k.2.clone());
         self.add(&self.tokens, key, fold, n);
@@ -162,6 +223,9 @@ impl Metrics {
 
     /// Count one failover between accounts.
     pub fn failover(&self, from: &str, to: &str, reason: &str) {
+        if increment_existing(&self.failovers, [from, to, reason], 1) {
+            return;
+        }
         let key = (s(from), s(to), s(reason));
         let fold = |k: &FailoverKey| (other(), other(), k.2.clone());
         self.bump(&self.failovers, key, fold);
@@ -169,9 +233,11 @@ impl Metrics {
 
     /// Count one transform and the bytes it saved, if any.
     pub fn transform(&self, name: &str, result: TransformResult, bytes_saved: u64) {
-        let key = (s(name), s(result.as_str()));
-        let fold = |k: &TransformKey| (other(), k.1.clone());
-        self.bump(&self.transforms, key, fold);
+        if !increment_existing(&self.transforms, [name, result.as_str()], 1) {
+            let key = (s(name), s(result.as_str()));
+            let fold = |k: &TransformKey| (other(), k.1.clone());
+            self.bump(&self.transforms, key, fold);
+        }
         if bytes_saved > 0 {
             self.add(&self.bytes_saved, s(name), |_| other(), bytes_saved);
         }
@@ -622,6 +688,54 @@ fn resident_memory_bytes() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn borrowed_tuple_order_matches_owned_tuple_order() {
+        let mut map = BTreeMap::new();
+        for labels in [
+            ["a", "bc", ""],
+            ["ab", "c", ""],
+            ["a", "b", "x"],
+            ["", "", ""],
+        ] {
+            map.insert((s(labels[0]), s(labels[1]), s(labels[2])), 0u64);
+        }
+        let map = Mutex::new(map);
+        for labels in [
+            ["a", "bc", ""],
+            ["ab", "c", ""],
+            ["a", "b", "x"],
+            ["", "", ""],
+        ] {
+            assert!(increment_existing(&map, labels, 1));
+        }
+        assert!(!increment_existing(&map, ["missing", "", ""], 1));
+        assert!(lock(&map).values().all(|n| *n == 1));
+    }
+
+    #[test]
+    #[ignore = "manual repeated-label microbenchmark; run optimized with --nocapture"]
+    fn repeated_label_microbenchmark() {
+        let metrics = Metrics::new();
+        metrics.request("provider", "model", "account", "2xx");
+        let start = Instant::now();
+        for _ in 0..200_000 {
+            let key = (s("provider"), s("model"), s("account"), s("2xx"));
+            metrics.bump(&metrics.requests, key, |k| {
+                (other(), other(), other(), k.3.clone())
+            });
+        }
+        let owned = start.elapsed();
+        let start = Instant::now();
+        for _ in 0..200_000 {
+            metrics.request("provider", "model", "account", "2xx");
+        }
+        eprintln!(
+            "200000 repeated labels: owned={owned:?}, borrowed={:?}",
+            start.elapsed()
+        );
+        assert_eq!(*lock(&metrics.requests).values().next().unwrap(), 400_001);
+    }
 
     #[test]
     fn token_counters_saturate() {
