@@ -327,6 +327,22 @@ pub fn messages_to_chat(request: &Value, upstream_model: &str) -> Result<Value, 
         .into_iter()
         .flatten()
     {
+        if message
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    matches!(
+                        part.get("type").and_then(Value::as_str),
+                        Some("thinking" | "redacted_thinking")
+                    )
+                })
+            })
+        {
+            return Err(Error::bad_request(
+                "thinking blocks cannot be preserved when converting Messages to Chat",
+            ));
+        }
         messages_message(message, &mut messages);
     }
 
@@ -692,6 +708,23 @@ fn content_to_text(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thinking_blocks_are_rejected_instead_of_silently_dropped() {
+        for kind in ["thinking", "redacted_thinking"] {
+            for mixed in [false, true] {
+                let mut content = vec![json!({"type":kind,"thinking":"private","data":"opaque"})];
+                if mixed {
+                    content.push(json!({"type":"text","text":"answer"}));
+                }
+                assert!(messages_to_chat(
+                    &json!({"messages":[{"role":"assistant","content":content}]}),
+                    "m"
+                )
+                .is_err());
+            }
+        }
+    }
 
     #[test]
     fn converts_responses_request() {
