@@ -1,5 +1,7 @@
 //! Caller-owned execution bookkeeping. No production CLI providers are enabled here.
 //! Callers must serialize access and reap the owned process before `reaped`.
+pub mod transport;
+
 use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use std::{
