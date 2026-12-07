@@ -424,7 +424,7 @@ fn query_usage_summary(conn: &Connection, since_ts: i64) -> Result<Vec<UsageSumm
         let input: i64 = r.get(5)?;
         let cached_read: i64 = r.get(6)?;
         let cache_write: i64 = r.get(7)?;
-        let total_input = input + cached_read + cache_write;
+        let total_input = input as f64 + cached_read as f64 + cache_write as f64;
         Ok(UsageSummary {
             provider: r.get(0)?,
             model: r.get(1)?,
@@ -435,14 +435,60 @@ fn query_usage_summary(conn: &Connection, since_ts: i64) -> Result<Vec<UsageSumm
             cached_read: cached_read as u64,
             cache_write: cache_write as u64,
             output: r.get::<_, i64>(8)? as u64,
-            cache_read_share: if total_input == 0 {
+            cache_read_share: if total_input == 0.0 {
                 0.0
             } else {
-                (cached_read as f64 / total_input as f64).min(1.0)
+                (cached_read as f64 / total_input).min(1.0)
             },
         })
     })?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    match rows.collect::<rusqlite::Result<Vec<_>>>() {
+        Ok(summary) => Ok(summary),
+        Err(rusqlite::Error::SqliteFailure(_, Some(message))) if message == "integer overflow" => {
+            // Keep normal summaries in SQL; only extreme totals need wider accumulation.
+            query_usage_summary_wide(conn, since_ts)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn query_usage_summary_wide(conn: &Connection, since_ts: i64) -> Result<Vec<UsageSummary>> {
+    let mut stmt = conn.prepare("SELECT provider, model, account, status, input, cached_read, cache_write, output FROM usage WHERE ts >= ?1")?;
+    let mut rows = stmt.query([since_ts])?;
+    let mut groups = std::collections::BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let key: (String, String, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
+        let counts = groups.entry(key).or_insert([0u128; 6]);
+        counts[0] += 1;
+        counts[1] += u128::from(row.get::<_, i64>(3)? >= 400);
+        for (i, count) in counts[2..].iter_mut().enumerate() {
+            *count += u128::from(row.get::<_, u64>(i + 4)?);
+        }
+    }
+    Ok(groups
+        .into_iter()
+        .map(|((provider, model, account), counts)| {
+            let [requests, errors, input, cached_read, cache_write, output] = counts;
+            let total = input as f64 + cached_read as f64 + cache_write as f64;
+            let clamp = |n: u128| n.min(u128::from(u64::MAX)) as u64;
+            UsageSummary {
+                provider,
+                model,
+                account,
+                requests: clamp(requests),
+                errors: clamp(errors),
+                input: clamp(input),
+                cached_read: clamp(cached_read),
+                cache_write: clamp(cache_write),
+                output: clamp(output),
+                cache_read_share: if total == 0.0 {
+                    0.0
+                } else {
+                    cached_read as f64 / total
+                },
+            }
+        })
+        .collect())
 }
 
 fn create_private_dir(dir: &Path) -> Result<()> {
@@ -756,6 +802,48 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
         assert_eq!(store.usage_summary(0).unwrap()[0].requests, 1);
         assert!(store.get_session("old").unwrap().is_none());
+    }
+
+    #[test]
+    fn usage_summary_handles_large_cross_column_totals() {
+        let dir = TempDir::new("usage-large");
+        let store = Store::open(dir.path()).unwrap();
+        let n = i64::MAX as u64;
+        store
+            .append_usage(&row(1_700_000_000, "openai", "m", n, n, n, 1))
+            .unwrap();
+        let summary = store.usage_summary(0).unwrap();
+        assert!((summary[0].cache_read_share - 1.0 / 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn usage_summary_saturates_extreme_aggregates_without_sql_overflow() {
+        let dir = TempDir::new("usage-aggregate-overflow");
+        let store = Store::open(dir.path()).unwrap();
+        for _ in 0..3 {
+            store
+                .append_usage(&row(1_700_000_000, "openai", "m", i64::MAX as u64, 0, 0, 1))
+                .unwrap();
+        }
+        let summary = store.usage_summary(0).unwrap();
+        assert_eq!(summary[0].input, u64::MAX);
+        assert_eq!(summary[0].requests, 3);
+        assert_eq!(summary[0].output, 3);
+        assert_eq!(
+            Store::usage_summary_readonly(dir.path(), 0).unwrap()[0].input,
+            u64::MAX
+        );
+        // The fallback keeps integer precision below saturation and ratios above it.
+        let exact = i64::MAX as u64 - 1;
+        for _ in 0..2 {
+            store
+                .append_usage(&row(1_700_000_000, "openai", "exact", exact, exact, 0, 0))
+                .unwrap();
+        }
+        let summary = store.usage_summary(0).unwrap();
+        assert_eq!(summary[0].model, "exact");
+        assert_eq!(summary[0].input, exact * 2);
+        assert_eq!(summary[0].cache_read_share, 0.5);
     }
 
     #[test]

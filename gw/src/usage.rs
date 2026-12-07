@@ -76,14 +76,16 @@ fn read(usage: &Value) -> Tokens {
         let cached = nested("/prompt_tokens_details/cached_tokens");
         let written = nested("/prompt_tokens_details/cache_write_tokens");
         return Tokens {
-            input: num("prompt_tokens").saturating_sub(cached + written),
+            input: num("prompt_tokens").saturating_sub(cached.saturating_add(written)),
             cached_read: cached,
             cache_write: written,
             output: num("completion_tokens"),
         };
     }
     let output = num("output_tokens");
-    if usage.get("cache_read_input_tokens").is_some() {
+    if usage.get("cache_read_input_tokens").is_some()
+        || usage.get("cache_creation_input_tokens").is_some()
+    {
         // Anthropic Messages: input_tokens already excludes the cache read.
         return Tokens {
             input: num("input_tokens"),
@@ -113,6 +115,29 @@ mod tests {
             (chat.input, chat.cached_read, chat.cache_write),
             (10, 40, 50)
         );
+    }
+
+    #[test]
+    fn cache_creation_without_reads_is_preserved() {
+        assert_eq!(
+            read(
+                &serde_json::json!({"input_tokens":10,"cache_creation_input_tokens":100,"output_tokens":5})
+            ),
+            Tokens {
+                input: 10,
+                cache_write: 100,
+                output: 5,
+                ..Tokens::default()
+            }
+        );
+    }
+
+    #[test]
+    fn excessive_cache_counts_do_not_overflow() {
+        let tokens = read(
+            &serde_json::json!({"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":u64::MAX,"cache_write_tokens":1}}),
+        );
+        assert_eq!(tokens.input, 0);
     }
 
     #[test]

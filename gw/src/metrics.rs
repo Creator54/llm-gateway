@@ -404,7 +404,7 @@ impl Metrics {
     }
 
     /// Add to a counter, folding when a new label set would break the cap.
-    /// The existing-label path allocates nothing.
+    /// Existing label sets reuse their stored key; callers still construct lookup keys.
     fn add<K: Ord>(
         &self,
         map: &Mutex<BTreeMap<K, u64>>,
@@ -414,13 +414,14 @@ impl Metrics {
     ) {
         let mut m = lock(map);
         if let Some(v) = m.get_mut(&key) {
-            *v += n;
+            *v = v.saturating_add(n);
             return;
         }
         if m.len() >= MAX_LABEL_SETS {
             self.overflow.fetch_add(1, Ordering::Relaxed);
             let folded = fold(&key);
-            *m.entry(folded).or_insert(0) += n;
+            let value = m.entry(folded).or_insert(0);
+            *value = value.saturating_add(n);
         } else {
             m.insert(key, n);
         }
@@ -491,7 +492,11 @@ fn observe(
     secs: f64,
 ) {
     let mut m = lock(map);
-    if !m.contains_key(provider) && m.len() >= MAX_LABEL_SETS {
+    if let Some(histogram) = m.get_mut(provider) {
+        histogram.observe(secs);
+        return;
+    }
+    if m.len() >= MAX_LABEL_SETS {
         overflow.fetch_add(1, Ordering::Relaxed);
         m.entry(s(OTHER)).or_default().observe(secs);
     } else {
@@ -617,6 +622,26 @@ fn resident_memory_bytes() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_counters_saturate() {
+        let metrics = Metrics::new();
+        metrics.tokens("p", "m", TokenKind::Input, u64::MAX);
+        metrics.tokens("p", "m", TokenKind::Input, 1);
+        assert_eq!(*lock(&metrics.tokens).values().next().unwrap(), u64::MAX);
+    }
+
+    #[test]
+    fn repeated_histogram_updates_reuse_label_entry() {
+        let metrics = Metrics::new();
+        metrics.observe_duration("p", 1.0);
+        let ptr = lock(&metrics.duration).keys().next().unwrap().as_ptr();
+        metrics.observe_duration("p", 2.0);
+        let map = lock(&metrics.duration);
+        assert_eq!(map.keys().next().unwrap().as_ptr(), ptr);
+        assert_eq!(map["p"].count, 2);
+        assert_eq!(map["p"].sum, 3.0);
+    }
 
     fn count_lines(out: &str, prefix: &str) -> usize {
         out.lines().filter(|l| l.starts_with(prefix)).count()

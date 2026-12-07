@@ -63,8 +63,8 @@ pub fn chat_request_to_messages(chat: &Value, upstream_model: &str) -> Result<Va
     body.insert("model".into(), json!(upstream_model));
     let max_tokens = chat
         .get("max_completion_tokens")
-        .or_else(|| chat.get("max_tokens"))
         .and_then(Value::as_u64)
+        .or_else(|| chat.get("max_tokens").and_then(Value::as_u64))
         .unwrap_or(DEFAULT_MAX_TOKENS);
     body.insert("max_tokens".into(), json!(max_tokens));
     if !system.is_empty() {
@@ -230,12 +230,14 @@ fn chat_usage(usage: &Value) -> Value {
     let number = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
     let cached = number("cache_read_input_tokens");
     let written = number("cache_creation_input_tokens");
-    let prompt = number("input_tokens") + cached + written;
+    let prompt = number("input_tokens")
+        .saturating_add(cached)
+        .saturating_add(written);
     let completion = number("output_tokens");
     json!({
         "prompt_tokens": prompt,
         "completion_tokens": completion,
-        "total_tokens": prompt + completion,
+        "total_tokens": prompt.saturating_add(completion),
         "prompt_tokens_details": { "cached_tokens": cached, "cache_write_tokens": written },
     })
 }
@@ -444,6 +446,30 @@ impl MessagesToChat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_totals_saturate_instead_of_wrapping() {
+        let usage = chat_usage(
+            &json!({"input_tokens":u64::MAX,"cache_read_input_tokens":1,"cache_creation_input_tokens":1,"output_tokens":1}),
+        );
+        assert_eq!(usage["prompt_tokens"], u64::MAX);
+        assert_eq!(usage["total_tokens"], u64::MAX);
+    }
+
+    #[test]
+    fn null_completion_limit_preserves_legacy_limit() {
+        for (completion, expected) in [(Value::Null, 1), (json!(2), 2)] {
+            let body = chat_request_to_messages(
+                &json!({
+                    "messages":[{"role":"user","content":"hello"}],
+                    "max_tokens":1, "max_completion_tokens":completion
+                }),
+                "claude",
+            )
+            .unwrap();
+            assert_eq!(body["max_tokens"], expected);
+        }
+    }
 
     #[test]
     fn request_maps_system_tools_and_tool_results() {
