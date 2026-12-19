@@ -444,7 +444,7 @@ impl Plan {
 }
 
 /// Read a request body of at most `max` bytes; `Err` is the reply to send instead.
-async fn read_body(body: Body, max: usize) -> Result<Bytes, Response> {
+async fn read_body(body: Body, max: usize) -> Result<Bytes, Box<Response>> {
     let over = Arc::new(AtomicBool::new(false));
     let mut stream = limited(body, max, over);
     let mut buf = Vec::new();
@@ -452,10 +452,10 @@ async fn read_body(body: Body, max: usize) -> Result<Bytes, Response> {
         match frame {
             Ok(frame) => buf.extend_from_slice(&frame),
             Err(_) => {
-                return Err(json_error(
+                return Err(Box::new(json_error(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "request body too large",
-                ))
+                )))
             }
         }
     }
@@ -463,16 +463,16 @@ async fn read_body(body: Body, max: usize) -> Result<Bytes, Response> {
 }
 
 /// Auth, upgrade and size checks, then the body. `Err` is the reply to send instead.
-async fn prepare(st: &Gateway, req: Request) -> Result<Plan, Response> {
+async fn prepare(st: &Gateway, req: Request) -> Result<Plan, Box<Response>> {
     let strip_authorization = match authenticate(st, req.headers()) {
         Some(strip) => strip,
-        None => return Err(unauthorized()),
+        None => return Err(Box::new(unauthorized())),
     };
     if is_websocket_upgrade(req.headers()) {
-        return Err(json_error(
+        return Err(Box::new(json_error(
             StatusCode::NOT_IMPLEMENTED,
             "websocket not supported yet",
-        ));
+        )));
     }
     let declared_len = req
         .headers()
@@ -480,10 +480,10 @@ async fn prepare(st: &Gateway, req: Request) -> Result<Plan, Response> {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok());
     if declared_len.is_some_and(|len| len > st.max_body as u64) {
-        return Err(json_error(
+        return Err(Box::new(json_error(
             StatusCode::PAYLOAD_TOO_LARGE,
             "request body too large",
-        ));
+        )));
     }
     let (parts, body) = req.into_parts();
     let body = read_body(body, st.max_body).await?;
@@ -495,7 +495,7 @@ async fn forward(State(st): State<Arc<Gateway>>, req: Request) -> Response {
     match prepare(&st, req).await {
         // A provider with a native adapter is served here; everything else is forwarded.
         Ok(plan) => dispatch(&st, plan).await,
-        Err(response) => response,
+        Err(response) => *response,
     }
 }
 
@@ -505,7 +505,7 @@ async fn transformed(State(st): State<Arc<Gateway>>, req: Request) -> Response {
     let _inflight = st.metrics.inflight();
     let mut plan = match prepare(&st, req).await {
         Ok(plan) => plan,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     if !plan.body.is_empty() && plan.method != axum::http::Method::HEAD {
         let before = plan.body.len();
@@ -535,7 +535,7 @@ async fn count_tokens(State(st): State<Arc<Gateway>>, req: Request) -> Response 
     let started = Instant::now();
     let plan = match prepare(&st, req).await {
         Ok(plan) => plan,
-        Err(response) => return response,
+        Err(response) => return *response,
     };
     let count = tokens::estimate(&plan.body);
     let info = st.info(&plan.body);
