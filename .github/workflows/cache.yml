@@ -18,4 +18,5 @@ jobs:
         with:
           name: ${{ vars.CACHIX_CACHE }}
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      - run: nix develop -c cargo test --manifest-path gw/Cargo.toml
       - run: nix build .#gw -L

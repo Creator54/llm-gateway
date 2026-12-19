@@ -1,6 +1,6 @@
 # The Rust gateway. Source is filtered to gw/ so docs, nix and the old
 # TypeScript/Bun trees never enter the build inputs.
-{ lib, rustPlatform, python3 }:
+{ lib, rustPlatform }:
 let
   root = ../.;
   cargoManifest = builtins.fromTOML (builtins.readFile (root + "/gw/Cargo.toml"));
@@ -22,8 +22,9 @@ rustPlatform.buildRustPackage {
   buildAndTestSubdir = "gw";
   cargoLock.lockFile = root + "/gw/Cargo.lock";
 
-  # mcp::child tests spawn python3 as a fake MCP server.
-  nativeCheckInputs = [ python3 ];
+  # Tests run in CI via `cargo test`: the agy tests reject the ownership of the
+  # Nix build sandbox paths ("foreign-owned managed path").
+  doCheck = false;
 
   # reqwest uses rustls, so no openssl and no runtime dependencies at all.
   meta = {
