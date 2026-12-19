@@ -18,5 +18,7 @@ jobs:
         with:
           name: ${{ vars.CACHIX_CACHE }}
           authToken: ${{ secrets.CACHIX_AUTH_TOKEN }}
+      # Tests spawn `unshare --user`; Ubuntu 24.04 restricts it via AppArmor.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: nix develop -c cargo test --manifest-path gw/Cargo.toml
       - run: nix build .#gw -L
