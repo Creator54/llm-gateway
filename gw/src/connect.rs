@@ -329,6 +329,7 @@ impl Agent {
                     (
                         "providers.gw.compat".into(),
                         Scalar::Json(serde_json::json!({
+                            "sendSessionAffinityHeaders": true,
                             "supportsStore": false,
                             "supportsDeveloperRole": false,
                             "supportsReasoningEffort": true,
@@ -1180,6 +1181,7 @@ mod tests {
         assert_eq!(gateway["baseUrl"], URL);
         assert_eq!(gateway["apiKey"], KEY);
         assert_eq!(gateway["api"], "openai-completions");
+        assert_eq!(gateway["compat"]["sendSessionAffinityHeaders"], true);
         assert!(gateway["models"]["m"].is_object());
         // Other providers and pi's own cache warming are not ours to change.
         assert_eq!(models["providers"]["gateway"]["apiKey"], "sk-other");

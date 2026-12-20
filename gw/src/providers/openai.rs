@@ -97,7 +97,7 @@ impl OpenAi {
             None => req.body.clone(),
         };
         let body = outbound_body(&raw, &req.model, req.fast.unwrap_or(false))?;
-        let headers = outbound_headers(&req.headers, access, account_id, &body);
+        let headers = outbound_headers(&req.headers, access, account_id, &body, &req.session);
         let url = format!("{}/responses", self.base);
         let bytes = serde_json::to_vec(&body).map_err(|_| Failure::Retryable)?;
 
@@ -202,12 +202,21 @@ fn outbound_headers(
     access: &str,
     account_id: &str,
     body: &Value,
+    session: &str,
 ) -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     for name in FORWARD_HEADERS {
         if let Some(value) = incoming.get(name) {
             headers.insert(HeaderName::from_static(name), value.clone());
+        }
+    }
+    if !headers.contains_key("session_id") && !headers.contains_key("session-id") {
+        let session = session.trim();
+        if !session.is_empty() {
+            if let Ok(value) = HeaderValue::from_str(session) {
+                headers.insert(HeaderName::from_static("session_id"), value);
+            }
         }
     }
     if let Ok(value) = HeaderValue::from_bytes(format!("Bearer {access}").as_bytes()) {
@@ -1021,6 +1030,35 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("text/event-stream")
         );
+    }
+
+    #[tokio::test]
+    async fn synthesizes_session_id_header_from_request_session() {
+        let upstream =
+            Upstream::start("200 OK", &[("content-type", "text/event-stream")], "").await;
+        let mut req = request(Inbound::Responses, &[], &codex_body(), true);
+        req.session = "sess-from-body".into();
+        let reply = adapter(&upstream).send(&req, &account()).await.unwrap();
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(upstream.captured().header("session_id"), Some("sess-from-body"));
+    }
+
+    #[tokio::test]
+    async fn preserves_caller_session_header_over_request_session() {
+        let upstream =
+            Upstream::start("200 OK", &[("content-type", "text/event-stream")], "").await;
+        let mut req = request(
+            Inbound::Responses,
+            &[("session-id", "caller-hyphen")],
+            &codex_body(),
+            true,
+        );
+        req.session = "sess-from-body".into();
+        let reply = adapter(&upstream).send(&req, &account()).await.unwrap();
+        assert_eq!(reply.status, StatusCode::OK);
+        let captured = upstream.captured();
+        assert_eq!(captured.header("session-id"), Some("caller-hyphen"));
+        assert_eq!(captured.header("session_id"), None);
     }
 
     #[tokio::test]

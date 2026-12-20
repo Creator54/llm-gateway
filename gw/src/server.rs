@@ -629,11 +629,11 @@ impl Gateway {
 
     /// Whether an upstream is known to accept `prompt_cache_key` for `model`.
     fn cache_key_support(&self, model: &str) -> Option<bool> {
-        let (provider, _) = route_of(model);
+        let (provider, bare) = route_of(model);
         self.quirks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(&(provider, model.to_owned()))
+            .get(&(provider, bare))
             .copied()
     }
 
@@ -3199,5 +3199,21 @@ mod tests {
             header::HeaderValue::from_static("text/event-stream"),
         );
         response
+    }
+
+    #[tokio::test]
+    async fn cache_key_support_matches_bare_model_id() {
+        let state = temp_state();
+        let cfg = Config {
+            state_dir: state.clone(),
+            ..Config::default()
+        };
+        let gw = Gateway::new(&cfg).unwrap();
+        gw.quirks
+            .lock()
+            .unwrap()
+            .insert(("openai".to_owned(), "gpt-6.1-sol".to_owned()), true);
+        assert_eq!(gw.cache_key_support("openai/gpt-6.1-sol"), Some(true));
+        assert_eq!(gw.cache_key_support("openai/other"), None);
     }
 }
