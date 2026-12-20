@@ -237,7 +237,7 @@ struct Gateway {
     /// Provider a bare model id routes to; `None` leaves it to the fallback.
     default_provider: Option<String>,
     /// Prefix hash and cache read of the last reply, for the cache-break detector.
-    prefix: Arc<Mutex<Option<(u64, u64)>>>,
+    prefix: Arc<Mutex<HashMap<String, (u64, u64)>>>,
     /// Request counters rendered at `/metrics`.
     metrics: Arc<metrics::Metrics>,
     /// Serve `/metrics` at all; off keeps the port for proxying only.
@@ -344,7 +344,7 @@ impl Gateway {
                     )
                 })
                 .collect(),
-            prefix: Arc::new(Mutex::new(None)),
+            prefix: Arc::new(Mutex::new(HashMap::new())),
             metrics: Arc::new(metrics::Metrics::new()),
             metrics_on: cfg.metrics,
             default_provider: cfg
@@ -1830,7 +1830,7 @@ struct Track {
     started: Instant,
     hash: Option<u64>,
     journal: Option<Arc<Journal>>,
-    prefix: Arc<Mutex<Option<(u64, u64)>>>,
+    prefix: Arc<Mutex<HashMap<String, (u64, u64)>>>,
     metrics: Arc<metrics::Metrics>,
     /// Time to the first body chunk; `None` until it arrives.
     ttfb: Option<f64>,
@@ -1933,17 +1933,24 @@ impl Track {
     }
 
     fn check_cache_break(&self, cached_read: u64) {
+        const MAX_PREFIX_SESSIONS: usize = 256;
         let Some(hash) = self.hash else {
             return;
         };
-        let previous = self
-            .prefix
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace((hash, cached_read));
+        if self.info.session.is_empty() {
+            return;
+        }
+        let previous = {
+            let mut map = self.prefix.lock().unwrap_or_else(|e| e.into_inner());
+            if map.len() >= MAX_PREFIX_SESSIONS && !map.contains_key(&self.info.session) {
+                map.clear();
+            }
+            map.insert(self.info.session.clone(), (hash, cached_read))
+        };
         if let Some((previous, before)) = previous {
             if previous != hash && cached_read < before {
                 tracing::info!(
+                    session = %self.info.session,
                     path = %self.path,
                     before,
                     after = cached_read,
@@ -3215,5 +3222,39 @@ mod tests {
             .insert(("openai".to_owned(), "gpt-6.1-sol".to_owned()), true);
         assert_eq!(gw.cache_key_support("openai/gpt-6.1-sol"), Some(true));
         assert_eq!(gw.cache_key_support("openai/other"), None);
+    }
+
+    #[tokio::test]
+    async fn cache_break_tracking_is_scoped_per_session() {
+        let state = temp_state();
+        let cfg = Config {
+            state_dir: state.clone(),
+            ..Config::default()
+        };
+        let gw = Gateway::new(&cfg).unwrap();
+        let make_track = |session: &str, hash: u64| Track {
+            path: "/v1/chat/completions".to_owned(),
+            info: RequestInfo {
+                session: session.to_owned(),
+                provider: "openai".to_owned(),
+                account: "auto".to_owned(),
+                model: "gpt-6.1-sol".to_owned(),
+                fast: false,
+            },
+            status: 200,
+            started: Instant::now(),
+            hash: Some(hash),
+            journal: None,
+            prefix: Arc::clone(&gw.prefix),
+            metrics: Arc::clone(&gw.metrics),
+            ttfb: None,
+            store: None,
+            quirks: Arc::clone(&gw.quirks),
+        };
+        make_track("sess-a", 111).check_cache_break(50_000);
+        make_track("sess-b", 222).check_cache_break(0);
+        let map = gw.prefix.lock().unwrap();
+        assert_eq!(map.get("sess-a"), Some(&(111, 50_000)));
+        assert_eq!(map.get("sess-b"), Some(&(222, 0)));
     }
 }
