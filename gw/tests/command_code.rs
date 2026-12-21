@@ -430,10 +430,12 @@ async fn buffers_responses_reply() {
     assert_eq!(body["object"], "response");
     assert_eq!(body["status"], "completed");
     assert_eq!(body["model"], "deepseek/deepseek-v4.1-flash");
-    assert_eq!(body["output"][0]["content"][0]["text"], "Hello");
-    assert_eq!(body["output"][1]["type"], "function_call");
-    assert_eq!(body["output"][1]["call_id"], "call_9");
-    assert_eq!(body["output"][1]["arguments"], r#"{"path":"a"}"#);
+    assert_eq!(body["output"][0]["type"], "reasoning");
+    assert_eq!(body["output"][0]["summary"][0]["text"], "think");
+    assert_eq!(body["output"][1]["content"][0]["text"], "Hello");
+    assert_eq!(body["output"][2]["type"], "function_call");
+    assert_eq!(body["output"][2]["call_id"], "call_9");
+    assert_eq!(body["output"][2]["arguments"], r#"{"path":"a"}"#);
     assert_eq!(body["usage"]["input_tokens"], 12);
     assert_eq!(body["usage"]["output_tokens"], 5);
 }
@@ -448,7 +450,9 @@ async fn buffers_messages_and_chat_replies() {
     let (result, _seen) = send(Fake::ndjson(STREAM), Inbound::Messages, body, false).await;
     let reply: Value = serde_json::from_slice(&collected(result.expect("reply")).await).unwrap();
     assert_eq!(reply["type"], "message");
-    assert_eq!(reply["content"][0]["text"], "Hello");
+    assert_eq!(reply["content"][0]["type"], "thinking");
+    assert_eq!(reply["content"][0]["thinking"], "think");
+    assert_eq!(reply["content"][1]["text"], "Hello");
     assert_eq!(reply["stop_reason"], "tool_use");
 
     let body = json!({

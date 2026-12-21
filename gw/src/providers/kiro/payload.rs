@@ -257,18 +257,9 @@ fn finish(
     names: ToolNames,
     mode: CompletionMode,
 ) -> Result<Built, String> {
-    let has_results =
-        matches!(&current, Turn::User { tool_results, .. } if !tool_results.is_empty());
     if let Turn::User { content, .. } = &mut current {
-        if mode == CompletionMode::TextFallback {
-            if content != COMPLETION_RETRY_MESSAGE {
-                append_text(content, COMPLETION_RETRY_MESSAGE);
-            }
-        } else if !has_results
-            && content != CONTINUATION_MESSAGE
-            && content != COMPLETION_RETRY_MESSAGE
-        {
-            *content = inject_thinking_tags(content, chat, &model_id);
+        if mode == CompletionMode::TextFallback && content != COMPLETION_RETRY_MESSAGE {
+            append_text(content, COMPLETION_RETRY_MESSAGE);
         }
     }
     for turn in history.iter().chain(std::iter::once(&current)) {
@@ -578,17 +569,24 @@ fn bounded_system(parts: Vec<String>) -> String {
 
 /// Native effort fields, only where the model is measured to accept them.
 fn effort_fields(chat: &Value, model_id: &str) -> Result<Option<Value>, String> {
-    let Some(effort) = chat.get("reasoning_effort").and_then(Value::as_str) else {
+    let Some(value) = chat
+        .get("reasoning_effort")
+        .filter(|value| !value.is_null())
+    else {
         return Ok(None);
     };
-    if effort == "none" {
-        return Ok(None);
-    }
+    let effort = value
+        .as_str()
+        .ok_or_else(|| "Kiro reasoning_effort must be a string".to_owned())?;
     let field = match model_id {
         "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna" | "gpt-6-sol" | "gpt-6-luna"
         | "gpt-6.1-sol" => "reasoning",
         "claude-opus-5" | "claude-opus-5.5" => "output_config",
-        _ => return Ok(None),
+        _ => {
+            return Err(format!(
+                "Kiro {model_id} has no verified native reasoning controls"
+            ))
+        }
     };
     if !matches!(effort, "low" | "medium" | "high" | "xhigh" | "max") {
         return Err(format!(
@@ -596,40 +594,9 @@ fn effort_fields(chat: &Value, model_id: &str) -> Result<Option<Value>, String> 
         ));
     }
     if matches!(model_id, "gpt-5.6-luna" | "gpt-5.6-terra") && effort == "xhigh" {
-        return Ok(None);
+        return Err(format!(
+            "Kiro {model_id} has no verified native xhigh reasoning control"
+        ));
     }
     Ok(Some(json!({ field: { "effort": effort } })))
-}
-
-fn inject_thinking_tags(content: &str, chat: &Value, model_id: &str) -> String {
-    let Some(effort) = chat.get("reasoning_effort").and_then(Value::as_str) else {
-        return content.to_owned();
-    };
-    if effort == "none" || effort_fields(chat, model_id).ok().flatten().is_some() {
-        return content.to_owned();
-    }
-    let ratio = match effort {
-        "minimal" => 0.10,
-        "low" => 0.20,
-        "medium" => 0.50,
-        "high" => 0.80,
-        "xhigh" => 0.90,
-        "max" => 0.95,
-        _ => return content.to_owned(),
-    };
-    let max_tokens = chat
-        .get("max_tokens")
-        .and_then(Value::as_u64)
-        .filter(|value| *value > 0)
-        .unwrap_or(4096);
-    let budget = ((max_tokens as f64 * ratio).floor() as u64).max(1);
-    let instruction = [
-        "Think in English for better reasoning quality.",
-        "Be thorough and systematic, consider edge cases, challenge assumptions, and verify reasoning before answering.",
-        "After thinking, respond in the user's language.",
-    ]
-    .join("\n");
-    format!(
-        "<thinking_mode>enabled</thinking_mode>\n<max_thinking_length>{budget}</max_thinking_length>\n<thinking_instruction>{instruction}</thinking_instruction>\n\n{content}"
-    )
 }

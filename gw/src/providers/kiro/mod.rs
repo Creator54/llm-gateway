@@ -83,12 +83,23 @@ fn token(credential: &Credential) -> Option<&str> {
 }
 
 fn chat_request(req: &Request) -> Result<Value, Failure> {
-    let body: Value = serde_json::from_slice(&req.body).map_err(|error| {
+    let mut body: Value = serde_json::from_slice(&req.body).map_err(|error| {
         fatal(
             StatusCode::BAD_REQUEST,
             format!("invalid request body: {error}"),
         )
     })?;
+    if ["thinking", "output_config", "reasoning"]
+        .iter()
+        .any(|key| {
+            body.get(key).is_some_and(|value| !value.is_null())
+                && (*key != "reasoning" || req.inbound != Inbound::Responses)
+        })
+    {
+        return Err(fatal(StatusCode::BAD_REQUEST,
+            "Kiro supports reasoning_effort (Responses: reasoning.effort), not native thinking/output_config controls"));
+    }
+    strip_display_reasoning(&mut body, req.inbound)?;
     match req.inbound {
         // The body still names what the client sent (`kiro@account/model`); use the routed id.
         Inbound::Chat => {
@@ -99,6 +110,65 @@ fn chat_request(req: &Request) -> Result<Value, Failure> {
         Inbound::Responses => responses_to_chat(&body, &req.model).map_err(translate_failure),
         Inbound::Messages => messages_to_chat(&body, &req.model).map_err(translate_failure),
     }
+}
+
+// Unsigned display text is not vendor replay state; never forward it as a signature.
+fn strip_display_reasoning(body: &mut Value, inbound: Inbound) -> Result<(), Failure> {
+    let invalid = || {
+        fatal(
+            StatusCode::BAD_REQUEST,
+            "Kiro cannot replay signed or opaque reasoning state",
+        )
+    };
+    match inbound {
+        Inbound::Responses => {
+            if let Some(items) = body.get_mut("input").and_then(Value::as_array_mut) {
+                for item in items.iter().filter(|item| item["type"] == "reasoning") {
+                    let object = item.as_object().ok_or_else(invalid)?;
+                    if object
+                        .keys()
+                        .any(|key| !matches!(key.as_str(), "id" | "type" | "summary"))
+                        || !item
+                            .get("summary")
+                            .and_then(Value::as_array)
+                            .is_some_and(|parts| {
+                                parts.iter().all(|part| {
+                                    part.as_object().is_some_and(|object| object.len() == 2)
+                                        && part["type"] == "summary_text"
+                                        && part["text"].is_string()
+                                })
+                            })
+                    {
+                        return Err(invalid());
+                    }
+                }
+                items.retain(|item| item["type"] != "reasoning");
+            }
+        }
+        Inbound::Messages => {
+            for message in body
+                .get_mut("messages")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                let assistant = message["role"] == "assistant";
+                if let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) {
+                    for part in parts.iter().filter(|part| part["type"] == "thinking") {
+                        if !assistant
+                            || !part.as_object().is_some_and(|object| object.len() == 2)
+                            || !part["thinking"].is_string()
+                        {
+                            return Err(invalid());
+                        }
+                    }
+                    parts.retain(|part| part["type"] != "thinking");
+                }
+            }
+        }
+        Inbound::Chat => {}
+    }
+    Ok(())
 }
 
 fn translate_failure(error: crate::translate::Error) -> Failure {

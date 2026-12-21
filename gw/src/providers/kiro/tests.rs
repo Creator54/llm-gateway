@@ -881,3 +881,186 @@ async fn a_retry_that_only_talks_keeps_the_first_answer() {
     let retry = talk("I don't have an existing task to continue.");
     assert_eq!(content_after_retry(retry).await, ["gwtest", "gwtest"]);
 }
+
+#[test]
+fn reasoning_controls_never_fall_back_to_prompt_injection() {
+    for (model, effort) in [
+        ("claude-haiku-4.5", serde_json::json!("high")),
+        ("gpt-5.6-luna", serde_json::json!("xhigh")),
+        ("gpt-6-sol", serde_json::json!("none")),
+        ("gpt-6-sol", serde_json::json!(12)),
+        ("claude-haiku-4.5", serde_json::json!("invalid")),
+    ] {
+        let body = serde_json::json!({"model":model,"messages":[{"role":"user","content":"Hello"}],"reasoning_effort":effort});
+        assert!(
+            payload::build(&body, None, "test", None).is_err(),
+            "{model}: {effort}"
+        );
+    }
+}
+
+#[test]
+fn native_reasoning_preserves_the_user_prompt() {
+    for (model, field) in [
+        ("gpt-6-sol", "reasoning"),
+        ("claude-opus-5", "output_config"),
+    ] {
+        let body = serde_json::json!({"model":model,"messages":[{"role":"user","content":"Hello"}],"reasoning_effort":"high"});
+        let built = payload::build(&body, None, "test", None).unwrap();
+        assert_eq!(
+            built.body["additionalModelRequestFields"][field]["effort"],
+            "high"
+        );
+        assert_eq!(
+            built
+                .body
+                .pointer("/conversationState/currentMessage/userInputMessage/content")
+                .unwrap(),
+            "Hello"
+        );
+    }
+}
+
+#[test]
+fn explicit_native_thinking_is_not_silently_discarded() {
+    for inbound in [Inbound::Chat, Inbound::Messages] {
+        let body = serde_json::json!({"model":"claude-opus-5","messages":[{"role":"user","content":"Hello"}],"thinking":{"type":"enabled","budget_tokens":1024}});
+        assert!(chat_request(&request(inbound, body, false)).is_err());
+    }
+}
+
+#[test]
+fn accumulated_kiro_reasoning_is_preserved() {
+    let mut translator = response::Translator::new(
+        "gpt-6-sol",
+        wire::ToolNames::new(),
+        payload::CompletionMode::Disabled,
+        1,
+    );
+    translator
+        .push(response::Event::Reasoning("First ".into()))
+        .unwrap();
+    translator
+        .push(response::Event::Reasoning("second".into()))
+        .unwrap();
+    translator
+        .push(response::Event::Content("Answer".into()))
+        .unwrap();
+    assert_eq!(
+        translator.completion()["choices"][0]["message"]["reasoning_content"],
+        "First second"
+    );
+}
+
+#[tokio::test]
+async fn reasoning_survives_direct_kiro_for_every_inbound_protocol() {
+    for inbound in [Inbound::Chat, Inbound::Responses, Inbound::Messages] {
+        for streaming in [false, true] {
+            let mut frames = encode_message(
+                &[
+                    (":message-type", "event"),
+                    (":event-type", "reasoningContentEvent"),
+                ],
+                br#"{"text":"Consider this"}"#,
+            );
+            frames.extend(text_frame("Answer"));
+            let (base, _) = upstream(
+                200,
+                vec![("content-type", "application/vnd.amazon.eventstream")],
+                frames,
+            )
+            .await;
+            let body = match inbound {
+                Inbound::Responses => {
+                    serde_json::json!({"model":"gpt-6-sol","input":"Hello","reasoning":{"effort":"high"}})
+                }
+                _ => {
+                    serde_json::json!({"model":"gpt-6-sol","messages":[{"role":"user","content":"Hello"}],"reasoning_effort":"high","max_tokens":100})
+                }
+            };
+            let mut req = request(inbound, body, streaming);
+            req.model = "gpt-6-sol".into();
+            let reply = provider(&base)
+                .send(&req, &account(&[], "test-token"))
+                .await
+                .unwrap();
+            let mut bytes = Vec::new();
+            let mut stream = reply.body;
+            while let Some(chunk) = stream.next().await {
+                bytes.extend_from_slice(&chunk.unwrap());
+            }
+            let output = String::from_utf8(bytes).unwrap();
+            assert!(
+                output.contains("Consider this"),
+                "{inbound:?} streaming={streaming}: {output}"
+            );
+            assert!(output.contains("Answer"), "{output}");
+        }
+    }
+}
+
+#[test]
+fn kiro_display_reasoning_can_round_trip_without_signed_replay() {
+    for inbound in [Inbound::Responses, Inbound::Messages] {
+        let body = match inbound {
+            Inbound::Responses => {
+                serde_json::json!({"input":[{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Consider"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Answer"}]},{"role":"user","content":"Next"}]})
+            }
+            _ => {
+                serde_json::json!({"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"Consider"},{"type":"text","text":"Answer"}]},{"role":"user","content":"Next"}]})
+            }
+        };
+        let chat = chat_request(&request(inbound, body.clone(), false)).unwrap();
+        assert!(chat.to_string().contains("Answer"));
+        assert!(chat.to_string().contains("Next"));
+        let mut signed = body;
+        match inbound {
+            Inbound::Responses => {
+                signed["input"][0]["encrypted_content"] = serde_json::json!("opaque")
+            }
+            _ => signed["messages"][0]["content"][0]["signature"] = serde_json::json!("opaque"),
+        }
+        assert!(chat_request(&request(inbound, signed, false)).is_err());
+    }
+}
+
+#[test]
+fn internal_completion_tool_is_a_stop_not_a_caller_tool_wait() {
+    let mut translator = response::Translator::new(
+        "claude-haiku-4.5",
+        wire::ToolNames::new(),
+        payload::CompletionMode::Required,
+        1,
+    );
+    translator
+        .push(response::Event::Tool {
+            name: Some(wire::COMPLETION_TOOL.into()),
+            id: Some("final".into()),
+            input: Some(r#"{"answer":"hello"}"#.into()),
+            stop: None,
+        })
+        .unwrap();
+    translator
+        .push(response::Event::Tool {
+            name: None,
+            id: None,
+            input: None,
+            stop: Some(true),
+        })
+        .unwrap();
+    translator
+        .push(response::Event::Metadata {
+            usage: None,
+            stop: Some("TOOL_USE".into()),
+        })
+        .unwrap();
+    let final_chunks = translator.finish();
+    assert_eq!(
+        final_chunks.last().unwrap()["choices"][0]["finish_reason"],
+        "stop"
+    );
+    assert_eq!(
+        translator.completion()["choices"][0]["finish_reason"],
+        "stop"
+    );
+}

@@ -195,6 +195,7 @@ pub(super) struct Translator {
     may_retry: bool,
     staged: Vec<Value>,
     text: String,
+    reasoning: String,
     calls: Vec<Value>,
     open: Option<(String, String, String)>,
     usage: Option<Usage>,
@@ -229,6 +230,7 @@ impl Translator {
             may_retry: mode == CompletionMode::Required,
             staged: Vec::new(),
             text: String::new(),
+            reasoning: String::new(),
             calls: Vec::new(),
             open: None,
             usage: None,
@@ -261,6 +263,7 @@ impl Translator {
                 if text.is_empty() {
                     return Ok(Vec::new());
                 }
+                self.reasoning.push_str(&text);
                 Ok(vec![self.chunk(json!({ "reasoning_content": text }))])
             }
             Event::Tool {
@@ -395,7 +398,7 @@ impl Translator {
         let mut chunk = self.chunk(json!({}));
         let finish = if self.calls.is_empty() {
             match self.stop_reason.as_deref() {
-                Some("TOOL_USE") => "tool_calls",
+                Some("TOOL_USE") if !self.answered => "tool_calls",
                 Some(reason) if reason.contains("MAX_TOKENS") || reason.contains("LENGTH") => {
                     "length"
                 }
@@ -420,6 +423,9 @@ impl Translator {
         let mut message = Map::new();
         message.insert("role".into(), json!("assistant"));
         message.insert("content".into(), json!(self.text));
+        if !self.reasoning.is_empty() {
+            message.insert("reasoning_content".into(), json!(self.reasoning));
+        }
         if !self.calls.is_empty() {
             let calls: Vec<Value> = self
                 .calls
@@ -432,7 +438,7 @@ impl Translator {
         }
         let finish = if self.calls.is_empty() {
             match self.stop_reason.as_deref() {
-                Some("TOOL_USE") => "tool_calls",
+                Some("TOOL_USE") if !self.answered => "tool_calls",
                 Some(reason) if reason.contains("MAX_TOKENS") || reason.contains("LENGTH") => {
                     "length"
                 }

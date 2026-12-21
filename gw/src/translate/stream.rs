@@ -229,6 +229,8 @@ pub struct ResponsesStream {
     response_id: String,
     model: String,
     message_id: String,
+    reasoning_id: String,
+    reasoning: String,
     text: String,
     calls: BTreeMap<u64, CallState>,
     namespaces: ToolNamespaces,
@@ -247,6 +249,8 @@ impl ResponsesStream {
             response_id: response_id.into(),
             model: model.into(),
             message_id: new_id("msg"),
+            reasoning_id: new_id("rs"),
+            reasoning: String::new(),
             text: String::new(),
             calls: BTreeMap::new(),
             namespaces: super::tool_namespaces(request),
@@ -305,6 +309,13 @@ impl ResponsesStream {
         let Some(delta) = chunk.pointer("/choices/0/delta") else {
             return out;
         };
+        if let Some(reasoning) = delta
+            .get("reasoning_content")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            self.reasoning.push_str(reasoning);
+        }
         if let Some(text) = delta
             .get("content")
             .and_then(Value::as_str)
@@ -378,6 +389,38 @@ impl ResponsesStream {
         }
         let mut out = self.start();
         self.done = true;
+        if !self.reasoning.is_empty() {
+            let index = self.calls.len() + 1;
+            out.extend(self.event(
+                "response.output_item.added",
+                json!({ "output_index": index, "item": {
+                    "id": self.reasoning_id, "type": "reasoning", "summary": []
+                }}),
+            ));
+            out.extend(self.event(
+                "response.reasoning_summary_part.added",
+                json!({
+                    "item_id": self.reasoning_id, "output_index": index, "summary_index": 0,
+                    "part": { "type": "summary_text", "text": "" }
+                }),
+            ));
+            out.extend(self.event("response.reasoning_summary_text.delta", json!({
+                "item_id": self.reasoning_id, "output_index": index, "summary_index": 0, "delta": self.reasoning
+            })));
+            out.extend(self.event("response.reasoning_summary_text.done", json!({
+                "item_id": self.reasoning_id, "output_index": index, "summary_index": 0, "text": self.reasoning
+            })));
+            out.extend(self.event(
+                "response.reasoning_summary_part.done",
+                json!({
+                    "item_id": self.reasoning_id, "output_index": index, "summary_index": 0,
+                    "part": { "type": "summary_text", "text": self.reasoning }
+                }),
+            ));
+            out.extend(self.event("response.output_item.done", json!({ "output_index": index, "item": {
+                "id": self.reasoning_id, "type": "reasoning", "summary": [{ "type": "summary_text", "text": self.reasoning }]
+            }})));
+        }
         out.extend(self.event(
             "response.output_text.done",
             json!({ "item_id": self.message_id, "output_index": 0,
@@ -460,6 +503,10 @@ impl ResponsesStream {
         for state in self.calls.values() {
             output.push(state.item("completed", &state.arguments, &self.namespaces));
         }
+        if !self.reasoning.is_empty() {
+            output.push(json!({ "id": self.reasoning_id, "type": "reasoning",
+                "summary": [{ "type": "summary_text", "text": self.reasoning }] }));
+        }
         output
     }
 
@@ -493,6 +540,7 @@ impl ResponsesStream {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OpenBlock {
+    Thinking,
     Text,
     Tool,
 }
@@ -577,6 +625,32 @@ impl MessagesStream {
         let Some(delta) = chunk.pointer("/choices/0/delta") else {
             return out;
         };
+        if let Some(thinking) = delta
+            .get("reasoning_content")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let index = match self.open {
+                Some((OpenBlock::Thinking, index)) => index,
+                _ => {
+                    self.close_open(&mut out);
+                    let index = self.next_index;
+                    self.next_index += 1;
+                    self.open = Some((OpenBlock::Thinking, index));
+                    out.extend(messages_event(
+                        "content_block_start",
+                        json!({ "index": index,
+                        "content_block": { "type": "thinking", "thinking": "" } }),
+                    ));
+                    index
+                }
+            };
+            out.extend(messages_event(
+                "content_block_delta",
+                json!({ "index": index,
+                "delta": { "type": "thinking_delta", "thinking": thinking } }),
+            ));
+        }
         if let Some(text) = delta.get("content").and_then(Value::as_str) {
             let index = match self.open {
                 Some((OpenBlock::Text, index)) => index,
@@ -758,6 +832,83 @@ mod tests {
         stream.push_chunk(r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#);
         let out = text(stream.finish());
         assert!(out.contains(r#""stop_reason":"max_tokens""#), "{out}");
+    }
+
+    #[test]
+    fn streams_reasoning_to_both_protocols() {
+        let mut responses = ResponsesStream::new("r", "m", &json!({}));
+        let output =
+            text(responses.push_chunk(r#"{"choices":[{"delta":{"reasoning_content":"why"}}]}"#));
+        assert!(!output.contains("response.reasoning_summary_text.delta"));
+        let end = text(responses.finish());
+        assert!(end.contains("response.reasoning_summary_text.delta"));
+        assert!(
+            end.find("response.output_item.added").unwrap()
+                < end.find("response.reasoning_summary_text.delta").unwrap()
+        );
+        assert!(end.contains("response.reasoning_summary_text.done"));
+        let mut messages = MessagesStream::new("m1", "m");
+        let output =
+            text(messages.push_chunk(r#"{"choices":[{"delta":{"reasoning_content":"why"}}]}"#));
+        assert!(output.contains("thinking_delta"));
+        assert!(text(messages.finish()).contains("content_block_stop"));
+    }
+
+    #[test]
+    fn reasoning_events_have_matching_items_and_sequential_message_blocks() {
+        let chunks = [
+            r#"{"choices":[{"delta":{"reasoning_content":"first"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"answer"}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_content":"last"}}]}"#,
+        ];
+        let mut responses = ResponsesStream::new("r", "m", &json!({}));
+        let mut messages = MessagesStream::new("m", "m");
+        let mut response_bytes = Vec::new();
+        let mut message_bytes = Vec::new();
+        for chunk in chunks {
+            response_bytes.extend(responses.push_chunk(chunk));
+            message_bytes.extend(messages.push_chunk(chunk));
+        }
+        response_bytes.extend(responses.finish());
+        message_bytes.extend(messages.finish());
+        let events = |bytes| {
+            text(bytes)
+                .lines()
+                .filter_map(|line| {
+                    line.strip_prefix("data: ")
+                        .and_then(|data| serde_json::from_str::<Value>(data).ok())
+                })
+                .collect::<Vec<_>>()
+        };
+        let responses = events(response_bytes);
+        let delta = responses
+            .iter()
+            .position(|event| event["type"] == "response.reasoning_summary_text.delta")
+            .unwrap();
+        let id = &responses[delta]["item_id"];
+        assert!(responses[..delta].iter().any(|event| event["type"]
+            == "response.output_item.added"
+            && event["item"]["id"] == *id));
+        assert_eq!(
+            responses.last().unwrap()["response"]["output"][1]["summary"][0]["text"],
+            "firstlast"
+        );
+        let mut open = None;
+        let mut starts = 0;
+        for event in events(message_bytes) {
+            match event["type"].as_str() {
+                Some("content_block_start") => {
+                    assert!(open.is_none());
+                    open = Some(event["index"].clone());
+                    starts += 1;
+                }
+                Some("content_block_delta") => assert_eq!(open.as_ref(), Some(&event["index"])),
+                Some("content_block_stop") => assert_eq!(open.take(), Some(event["index"].clone())),
+                _ => {}
+            }
+        }
+        assert_eq!(starts, 3);
+        assert!(open.is_none());
     }
 
     #[test]

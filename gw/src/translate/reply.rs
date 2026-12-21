@@ -83,6 +83,13 @@ pub fn chat_to_responses(
         .ok_or_else(|| Error::bad_gateway("upstream response has no choices"))?;
     let calls = tool_calls(message);
     let mut output = Vec::new();
+    if let Some(reasoning) = message
+        .get("reasoning_content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        output.push(json!({ "id": new_id("rs"), "type": "reasoning", "summary": [{ "type": "summary_text", "text": reasoning }] }));
+    }
     if let Some(text) = text_of(message) {
         output.push(json!({
             "id": new_id("msg"), "type": "message", "status": "completed", "role": "assistant",
@@ -114,6 +121,13 @@ pub fn chat_to_messages(chat: &Value, requested_model: &str) -> Result<Value, Er
         .ok_or_else(|| Error::bad_gateway("upstream response has no choices"))?;
     let calls = tool_calls(message);
     let mut content = Vec::new();
+    if let Some(reasoning) = message
+        .get("reasoning_content")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        content.push(json!({ "type": "thinking", "thinking": reasoning }));
+    }
     if let Some(text) = text_of(message) {
         content.push(json!({ "type": "text", "text": text }));
     }
@@ -216,6 +230,20 @@ mod tests {
         assert_eq!(response["usage"]["total_tokens"], 13);
         assert_eq!(response["parallel_tool_calls"], true);
         assert!(response.get("incomplete_details").is_none());
+    }
+
+    #[test]
+    fn preserves_reasoning_in_whole_replies() {
+        let chat =
+            json!({"choices":[{"message":{"reasoning_content":"think", "content":"answer"}}]});
+        let response = chat_to_responses(&chat, "m", &json!({})).unwrap();
+        assert_eq!(response["output"][0]["type"], "reasoning");
+        assert_eq!(response["output"][0]["summary"][0]["text"], "think");
+        let message = chat_to_messages(&chat, "m").unwrap();
+        assert_eq!(
+            message["content"][0],
+            json!({"type":"thinking", "thinking":"think"})
+        );
     }
 
     #[test]

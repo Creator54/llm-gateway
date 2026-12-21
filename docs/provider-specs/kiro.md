@@ -1,5 +1,26 @@
 # Kiro provider — upstream wire spec (as implemented by opencodex)
 
+## Current Rust gateway reasoning behavior
+
+The historical opencodex description below is not a vendor API guarantee.
+The direct Rust provider forwards `reasoning_effort` (Responses: `reasoning.effort`)
+using its existing model-specific native mapping. Unsupported models, values,
+and explicit `none` return HTTP 400; `none` cannot promise disabled thinking.
+Omitting the setting leaves the upstream default unchanged. Null is treated as
+omitted. Native `thinking`, `output_config`, and Chat `reasoning` objects are
+rejected rather than silently dropped. No thinking instructions are injected
+into user content.
+
+Returned reasoning text is preserved as Chat `reasoning_content`, Responses
+reasoning summary text, or Messages thinking blocks, without fabricated
+signatures. Responses streaming buffers reasoning until the closing events;
+Chat and Messages deliver it incrementally. These are display representations,
+not signed reasoning state suitable for replay to another provider. Kiro accepts
+these unsigned display-only blocks in subsequent history and omits them before
+upstream conversion, preserving text and tools; signed, encrypted, or redacted
+reasoning replay remains unsupported. Native parameter acceptance still requires
+release-specific upstream verification.
+
 ## 1. Endpoint
 
 - Method `POST`, URL `https://runtime.{region}.kiro.dev/`. Path `/`, no query, no fragment (`src/adapters/kiro/wire.ts:68-77`).
