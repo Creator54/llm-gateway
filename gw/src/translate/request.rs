@@ -63,6 +63,12 @@ pub fn chat_to_responses(request: &Value, upstream_model: &str) -> Result<Value,
         "prompt_cache_retention",
         "prompt_cache_retention",
     );
+    copy(
+        request,
+        object,
+        "prompt_cache_options",
+        "prompt_cache_options",
+    );
     if let Some(max) = request
         .get("max_completion_tokens")
         .or_else(|| request.get("max_tokens"))
@@ -724,6 +730,17 @@ mod tests {
                 .is_err());
             }
         }
+    }
+
+    #[test]
+    fn chat_to_responses_preserves_prompt_cache_options() {
+        let options = json!({"enabled": true});
+        let body = chat_to_responses(
+            &json!({"messages":[{"role":"user","content":"hi"}],"prompt_cache_options":options}),
+            "m",
+        )
+        .unwrap();
+        assert_eq!(body["prompt_cache_options"], json!({"enabled": true}));
     }
 
     #[test]

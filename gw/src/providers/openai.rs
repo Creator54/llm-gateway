@@ -126,12 +126,8 @@ impl OpenAi {
             headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
         }
         let body = if chat && req.stream {
-            let include_usage = chat_body
-                .as_ref()
-                .and_then(|value| value.pointer("/stream_options/include_usage"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            chat_stream(response, &req.model, include_usage)
+            // Tracking reads the translated stream, so usage must survive conversion.
+            chat_stream(response, &req.model, true)
         } else if req.stream {
             relay(response)
         } else {

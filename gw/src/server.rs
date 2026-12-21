@@ -629,7 +629,10 @@ impl Gateway {
 
     /// Whether an upstream is known to accept `prompt_cache_key` for `model`.
     fn cache_key_support(&self, model: &str) -> Option<bool> {
-        let (provider, bare) = route_of(model);
+        let (mut provider, mut bare) = route_of(model);
+        if provider.is_empty() {
+            (provider, bare) = self.resolve_bare(model)?;
+        }
         self.quirks
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1336,6 +1339,10 @@ impl Gateway {
         account: &provider::Account,
     ) -> AttemptResult {
         let now = Instant::now();
+        // One event per upstream attempt, without prompts, headers, or session identifiers.
+        tracing::debug!(provider = provider_name, model = %request.model,
+            account = %account.id, request_bytes = request.body.len(),
+            "upstream attempt");
         match adapter.send(request, account).await {
             Ok(reply) => {
                 self.lock_pool()
@@ -1854,6 +1861,11 @@ impl Track {
         self.check_cache_break(tokens.cached_read);
         self.count(&tokens);
         self.learn_cache_key(&tokens);
+        tracing::debug!(provider = %self.info.provider, model = %self.info.model,
+            account = %self.info.account, status = self.status,
+            input_tokens = tokens.input, cached_tokens = tokens.cached_read,
+            cache_write_tokens = tokens.cache_write, output_tokens = tokens.output,
+            "upstream usage");
         let Some(journal) = self.journal.as_deref() else {
             return;
         };
@@ -3222,6 +3234,7 @@ mod tests {
             .insert(("openai".to_owned(), "gpt-6.1-sol".to_owned()), true);
         assert_eq!(gw.cache_key_support("openai/gpt-6.1-sol"), Some(true));
         assert_eq!(gw.cache_key_support("openai/other"), None);
+        assert_eq!(gw.cache_key_support("gpt-6.1-sol"), Some(true));
     }
 
     #[tokio::test]

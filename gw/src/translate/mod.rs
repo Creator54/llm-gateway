@@ -144,6 +144,10 @@ fn chat_usage(usage: &Value) -> Value {
         .pointer("/input_tokens_details/cached_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let written = usage
+        .pointer("/input_tokens_details/cache_write_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let reasoning = usage
         .pointer("/output_tokens_details/reasoning_tokens")
         .and_then(Value::as_u64)
@@ -151,8 +155,8 @@ fn chat_usage(usage: &Value) -> Value {
     json!({
         "prompt_tokens": prompt,
         "completion_tokens": completion,
-        "total_tokens": if total == 0 { prompt + completion } else { total },
-        "prompt_tokens_details": { "cached_tokens": cached },
+        "total_tokens": if total == 0 { prompt.saturating_add(completion) } else { total },
+        "prompt_tokens_details": { "cached_tokens": cached, "cache_write_tokens": written },
         "completion_tokens_details": { "reasoning_tokens": reasoning },
     })
 }
@@ -164,9 +168,9 @@ fn responses_usage(usage: &Value) -> Value {
     let total = usage_number(usage, "total_tokens");
     json!({
         "input_tokens": prompt,
-        "input_tokens_details": { "cached_tokens": cached_tokens(usage) },
+        "input_tokens_details": { "cached_tokens": cached_tokens(usage), "cache_write_tokens": usage.pointer("/prompt_tokens_details/cache_write_tokens").and_then(Value::as_u64).unwrap_or(0) },
         "output_tokens": completion,
-        "total_tokens": if total == 0 { prompt + completion } else { total },
+        "total_tokens": if total == 0 { prompt.saturating_add(completion) } else { total },
     })
 }
 

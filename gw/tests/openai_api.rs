@@ -302,3 +302,17 @@ async fn upstream_errors_map_to_failover_decisions() {
         }
     ));
 }
+
+#[tokio::test]
+async fn translated_stream_keeps_usage_without_client_opt_in() {
+    const EVENTS: &str = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"output\":[],\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":40,\"cache_write_tokens\":20},\"output_tokens\":3}}}\n\n";
+    let (adapter, _) = spawn(200, EVENTS).await;
+    let body = json!({"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"echo","parameters":{"type":"object"}}}]});
+    let reply = adapter
+        .send(&request(Inbound::Chat, body, true, false), &keyed())
+        .await
+        .unwrap();
+    let output = text(reply).await;
+    assert!(output.contains("prompt_tokens"), "{output}");
+    assert!(output.contains("cache_write_tokens"), "{output}");
+}

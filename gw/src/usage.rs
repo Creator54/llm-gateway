@@ -94,12 +94,13 @@ fn read(usage: &Value) -> Tokens {
             output,
         };
     }
-    // OpenAI Responses: input_tokens includes the cached part.
+    // OpenAI Responses: input_tokens includes cache reads and writes.
     let cached = nested("/input_tokens_details/cached_tokens");
+    let written = nested("/input_tokens_details/cache_write_tokens");
     Tokens {
-        input: num("input_tokens").saturating_sub(cached),
+        input: num("input_tokens").saturating_sub(cached.saturating_add(written)),
         cached_read: cached,
-        cache_write: 0,
+        cache_write: written,
         output,
     }
 }
@@ -194,5 +195,28 @@ mod tests {
             out.merge(event(payload).unwrap());
         }
         assert_eq!(out.output, 9);
+    }
+}
+
+#[cfg(test)]
+mod cache_write_regression {
+    #[test]
+    fn responses_cache_writes_are_separate_and_saturating() {
+        let tokens = super::read(
+            &serde_json::json!({"input_tokens":100,"input_tokens_details":{"cached_tokens":40,"cache_write_tokens":20},"output_tokens":3}),
+        );
+        assert_eq!(
+            (
+                tokens.input,
+                tokens.cached_read,
+                tokens.cache_write,
+                tokens.output
+            ),
+            (40, 40, 20, 3)
+        );
+        let tokens = super::read(
+            &serde_json::json!({"input_tokens":1,"input_tokens_details":{"cached_tokens":u64::MAX,"cache_write_tokens":10}}),
+        );
+        assert_eq!(tokens.input, 0);
     }
 }

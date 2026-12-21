@@ -122,7 +122,8 @@ impl OpenAiApi {
         }
         if via_responses {
             return if req.stream {
-                let usage = chat_usage_asked(&req.body);
+                // Tracking reads the translated stream, including its final usage chunk.
+                let usage = true;
                 Ok(Reply {
                     status,
                     headers: stream_headers(),
@@ -218,14 +219,6 @@ fn shape(body: &Value) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-/// Whether the caller asked for the final usage chunk of a chat stream.
-fn chat_usage_asked(body: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|value| value.pointer("/stream_options/include_usage")?.as_bool())
-        .unwrap_or(false)
 }
 
 /// The client's body with the routed model, which is already the API's own shape. A chat
