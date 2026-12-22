@@ -581,7 +581,11 @@ async fn list_models(State(st): State<Arc<Gateway>>, req: Request) -> Response {
     {
         local.extend(st.pinned_models(&local));
     }
-    if local.is_empty() || declared_len.is_some_and(|len| len > 0) {
+    let local_only = req
+        .uri()
+        .query()
+        .is_some_and(|q| q.split('&').any(|p| p == "local=1"));
+    if (!local_only && local.is_empty()) || declared_len.is_some_and(|len| len > 0) {
         return forward(State(st), req).await;
     }
     let mut rendered = models::render(&local, shape);
@@ -2745,6 +2749,22 @@ mod tests {
         assert_eq!(resp.status(), 401);
         let resp = client.get(&url).bearer_auth("secret").send().await.unwrap();
         assert_eq!(resp.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn local_only_catalog_authenticates_without_forwarding_empty_state() {
+        let key = TempKey::new("secret");
+        let cfg = Config {
+            api_key_file: Some(key.0.clone()),
+            state_dir: temp_state(),
+            ..Config::default()
+        };
+        let url = format!("http://{}/v1/models?local=1", gateway_with(cfg).await);
+        let client = reqwest::Client::new();
+        assert_eq!(client.get(&url).send().await.unwrap().status(), 401);
+        let response = client.get(&url).bearer_auth("secret").send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(json_body(response).await["data"], json!([]));
     }
 
     #[tokio::test]

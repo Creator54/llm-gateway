@@ -50,7 +50,24 @@ gw disconnect codex
 `openai-api` calls `api.openai.com/v1` with a platform key (`openai-api/gpt-5.5`).
 `gemini-api` is the same shape for Google: a pay-per-token key against
 `generativelanguage.googleapis.com/v1beta` (`gemini-api/gemini-2.0-flash`).
-`gw models --refresh` lists the models a key can use.
+`gw models --refresh --provider anthropic` refreshes only Anthropic's available models.
+Omit `--provider` to refresh all supported discovery providers.
+
+On a NixOS system gateway, use `gw --service` for the service's accounts and state
+(existing sudo authorization required), not your personal `~/.config/gw`:
+
+```sh
+gw --service account list
+gw --service login anthropic --no-browser
+gw --service models --refresh --provider anthropic
+gw --service status
+```
+
+Service mode also supports `combo list` and MCP list/token/test/refresh. Edit
+service combo/MCP settings in Nix; setup/connect/disconnect remain user-local.
+Model refresh updates the server catalog and clients registered in that state;
+it does not rewrite agent configs on other machines. Re-run `gw connect <agent>`
+locally against your configured gateway to sync those clients.
 
 ## Models and routing
 

@@ -39,17 +39,33 @@ pub fn load(state_dir: &Path) -> BTreeMap<String, Vec<String>> {
 /// fails keeps its previously saved list. Each provider reports its model count, or the
 /// first account error when none succeeded.
 pub async fn refresh(cfg: &Config) -> anyhow::Result<Vec<(String, anyhow::Result<usize>)>> {
-    let store = creds::Store::load(&cfg.state_dir)?;
-    let client = reqwest::Client::new();
-    let mut saved = load_accounts(&cfg.state_dir);
-    let mut report = Vec::new();
-    for provider in [
+    refresh_provider(cfg, None).await
+}
+
+/// Refresh only the selected provider when supplied; validate before making requests.
+pub async fn refresh_provider(
+    cfg: &Config,
+    selected: Option<&str>,
+) -> anyhow::Result<Vec<(String, anyhow::Result<usize>)>> {
+    const PROVIDERS: &[&str] = &[
         "anthropic",
         "antigravity",
         "command-code",
         "gemini-api",
         "openai-api",
-    ] {
+    ];
+    anyhow::ensure!(
+        selected.is_none_or(|p| PROVIDERS.contains(&p)),
+        "provider does not support model discovery"
+    );
+    let store = creds::Store::load(&cfg.state_dir)?;
+    let client = reqwest::Client::new();
+    let mut saved = load_accounts(&cfg.state_dir);
+    let mut report = Vec::new();
+    for &provider in PROVIDERS
+        .iter()
+        .filter(|&&p| selected.is_none_or(|s| s == p))
+    {
         let accounts = store.accounts(provider);
         let mut first_error = None;
         let mut succeeded = false;
@@ -337,5 +353,34 @@ mod tests {
         assert_eq!(load(&dir)["anthropic"], ["m", "n"]);
         assert_eq!(load_accounts(&dir)["anthropic"]["a"], ["m"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod scoped_refresh_tests {
+    #[tokio::test]
+    async fn unsupported_provider_fails_before_store_or_network_access() {
+        let cfg = crate::config::Config {
+            state_dir: "/nonexistent/gw-scope-test".into(),
+            ..Default::default()
+        };
+        assert!(super::refresh_provider(&cfg, Some("not-a-provider"))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("does not support"));
+    }
+    #[tokio::test]
+    async fn anthropic_scope_reports_only_anthropic_without_accounts() {
+        let cfg = crate::config::Config {
+            state_dir: format!("/tmp/gw-empty-model-scope-{}", std::process::id()).into(),
+            ..Default::default()
+        };
+        let results = super::refresh_provider(&cfg, Some("anthropic"))
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, "anthropic");
+        assert!(results[0].1.is_err());
     }
 }

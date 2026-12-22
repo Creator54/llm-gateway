@@ -182,7 +182,7 @@ fn service_admin_rejects_non_admin_commands_and_config_override() {
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr)
-        .contains("supports login, account, and status only"));
+        .contains("--service supports login, account, status, models"));
     let output = Command::new(env!("CARGO_BIN_EXE_gw"))
         .args([
             "--service",
@@ -195,4 +195,14 @@ fn service_admin_rejects_non_admin_commands_and_config_override() {
         .unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be used with"));
+}
+
+#[test]
+fn model_provider_requires_refresh() {
+    let output = Command::new(env!("CARGO_BIN_EXE_gw"))
+        .args(["models", "--provider", "anthropic"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--refresh"));
 }

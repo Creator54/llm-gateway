@@ -185,6 +185,9 @@ enum Cmd {
         /// Ask the providers for their live model lists first
         #[arg(long)]
         refresh: bool,
+        /// Refresh only this provider (requires --refresh).
+        #[arg(long, requires = "refresh")]
+        provider: Option<String>,
         /// Show which account can use which model (discovered providers only)
         #[arg(long, conflicts_with = "json")]
         accounts: bool,
@@ -285,14 +288,28 @@ fn service_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<std::
         .collect()
 }
 
+fn service_command(cmd: &Cmd) -> bool {
+    matches!(
+        cmd,
+        Cmd::Login { .. }
+            | Cmd::Account { .. }
+            | Cmd::Status { .. }
+            | Cmd::Models { .. }
+            | Cmd::Combo(ComboCmd::List)
+            | Cmd::Mcp(
+                McpCmd::List { .. }
+                    | McpCmd::Token(_)
+                    | McpCmd::Test { .. }
+                    | McpCmd::Refresh { .. }
+            )
+    )
+}
+
 fn service_admin(cli: &Cli) -> anyhow::Result<std::process::ExitStatus> {
     anyhow::ensure!(cfg!(target_os = "linux"), "--service requires Linux");
     anyhow::ensure!(
-        matches!(
-            cli.cmd,
-            Cmd::Login { .. } | Cmd::Account { .. } | Cmd::Status { .. }
-        ),
-        "--service supports login, account, and status only"
+        service_command(&cli.cmd),
+        "--service supports login, account, status, models, combo list, and MCP list/token/test/refresh; edit declarative combo/MCP settings in Nix; client setup/connect and serve remain user-local"
     );
     anyhow::ensure!(
         std::path::Path::new("/etc/gw/config.toml").exists(),
@@ -319,6 +336,14 @@ fn main() -> anyhow::Result<()> {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     let cli = Cli::parse();
+    if !cli.service
+        && cli.config.is_none()
+        && std::env::var_os("GW_CONFIG").is_none()
+        && std::path::Path::new("/etc/gw/config.toml").exists()
+        && service_command(&cli.cmd)
+    {
+        eprintln!("gw: using personal state, not the system gateway; use `gw --service ...` to administer the service");
+    }
     if cli.service {
         let status = service_admin(&cli)?;
         std::process::exit(status.code().unwrap_or(1));
@@ -401,13 +426,14 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         Cmd::Mcp(cmd) => mcp_cmd(&cfg, cli.config.as_deref(), cmd).await,
         Cmd::Models {
             refresh,
+            provider,
             accounts,
             pinned,
             json,
             filter,
         } => {
             if refresh {
-                refresh_models(&cfg).await?;
+                refresh_models(&cfg, provider.as_deref()).await?;
             }
             if accounts {
                 return account_models(&cfg);
@@ -585,6 +611,7 @@ async fn fetch_models(cfg: &gw::config::Config, pinned: bool) -> anyhow::Result<
         .query(&[
             ("accounts", if pinned { "1" } else { "0" }),
             ("status", "1"),
+            ("local", "1"),
         ]);
     if let Some(key) = read_key(cfg.api_key_file.as_deref())? {
         req = req.bearer_auth(key);
@@ -631,15 +658,25 @@ async fn model_ids(cfg: &gw::config::Config) -> anyhow::Result<Vec<String>> {
 
 /// `gw models --refresh`: fetch live lists from the providers, save them, and bring every
 /// connected agent's model list up to date.
-async fn refresh_models(cfg: &gw::config::Config) -> anyhow::Result<()> {
-    for (provider, result) in gw::discover::refresh(cfg).await? {
+async fn refresh_models(cfg: &gw::config::Config, selected: Option<&str>) -> anyhow::Result<()> {
+    // Authenticate the catalog request before changing discovery state.
+    model_ids(cfg).await?;
+    let mut failed = false;
+    for (provider, result) in gw::discover::refresh_provider(cfg, selected).await? {
         match result {
             Ok(count) => gw::ui::ok(&format!("{provider}: {count} models")),
-            Err(e) => gw::ui::warn(&format!("{provider}: {e:#}")),
+            Err(e) => {
+                failed = true;
+                gw::ui::warn(&format!("{provider}: {e:#}"));
+            }
         }
     }
     let agents = gw::connect::connected(&cfg.state_dir)?;
     if agents.is_empty() {
+        anyhow::ensure!(
+            !failed,
+            "model refresh failed; previous model lists were retained for failed accounts"
+        );
         return Ok(());
     }
     // The running gateway has to re-read the saved lists before it can serve them.
@@ -654,6 +691,7 @@ async fn refresh_models(cfg: &gw::config::Config) -> anyhow::Result<()> {
     for agent in agents {
         report(gw::connect::connect(&agent, &opts, &home)?);
     }
+    anyhow::ensure!(!failed, "model refresh partially failed; successful results were synchronized and previous lists retained for failed accounts");
     Ok(())
 }
 
@@ -1419,6 +1457,35 @@ mod tests {
 
 #[cfg(test)]
 mod service_tests {
+    #[test]
+    fn service_command_matrix() {
+        use clap::Parser;
+        for args in [
+            vec!["status"],
+            vec!["account", "list"],
+            vec!["login", "anthropic", "--no-browser"],
+            vec!["models", "--refresh", "--provider", "anthropic"],
+            vec!["combo", "list"],
+            vec!["mcp", "list"],
+            vec!["mcp", "token", "list"],
+            vec!["mcp", "refresh"],
+        ] {
+            let cli = super::Cli::try_parse_from(std::iter::once("gw").chain(args)).unwrap();
+            assert!(super::service_command(&cli.cmd));
+        }
+        for args in [
+            vec!["serve"],
+            vec!["restart"],
+            vec!["setup"],
+            vec!["connect", "pi"],
+            vec!["combo", "rm", "example"],
+            vec!["mcp", "rm", "example"],
+        ] {
+            let cli = super::Cli::try_parse_from(std::iter::once("gw").chain(args)).unwrap();
+            assert!(!super::service_command(&cli.cmd));
+        }
+    }
+
     #[test]
     fn service_flag_preserves_positional_values() {
         let args =
