@@ -13,6 +13,8 @@ let
   configFile = tomlFormat.generate "gw-config.toml" (lib.recursiveUpdate cfg.settings {
     listen = "127.0.0.1:${toString cfg.port}";
     state_dir = stateDirPath;
+    # Store only the path; CLI administration needs the same key as the service.
+    api_key_file = "/run/credentials/llm-gateway.service/api-key";
     max_body_bytes = cfg.maxBodyBytes;
     profile = cfg.profile;
   });

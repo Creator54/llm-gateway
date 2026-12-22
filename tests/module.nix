@@ -46,7 +46,7 @@ let
     in nixpkgs.lib.hasInfix ''--api-key-file "$CREDENTIALS_DIRECTORY/api-key"'' script
       && !(nixpkgs.lib.hasInfix "$state/api-key" script)
       && cfgToml.state_dir == "/var/lib/llm-gateway"
-      && !(cfgToml ? api_key_file)
+      && cfgToml.api_key_file == "/run/credentials/llm-gateway.service/api-key"
       && cfgToml.default_provider == "anthropic"
       && cfgToml.models.anthropic == [ "claude-sonnet-4-6" ])
     # A key inside the Nix store is rejected.
