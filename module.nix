@@ -92,6 +92,9 @@ in
     };
     users.groups.llm-gateway = { };
 
+    environment.etc."gw/config.toml".source = configFile;
+    environment.systemPackages = [ cfg.package ];
+
     systemd.services.llm-gateway = {
       description = "LLM gateway (gw)";
       after = [ "network-online.target" ];

@@ -30,6 +30,9 @@ struct Cli {
     /// Config file (default: $GW_CONFIG or ~/.config/gw/config.toml)
     #[arg(long, global = true)]
     config: Option<PathBuf>,
+    /// Administer the system gateway as llm-gateway through sudo (Linux).
+    #[arg(long, global = true, conflicts_with = "config")]
+    service: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -270,6 +273,44 @@ enum AccountCmd {
     },
 }
 
+fn service_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let mut positional = false;
+    args.into_iter()
+        .filter(|arg| {
+            if arg == "--" {
+                positional = true;
+            }
+            positional || arg != "--service"
+        })
+        .collect()
+}
+
+fn service_admin(cli: &Cli) -> anyhow::Result<std::process::ExitStatus> {
+    anyhow::ensure!(cfg!(target_os = "linux"), "--service requires Linux");
+    anyhow::ensure!(
+        matches!(
+            cli.cmd,
+            Cmd::Login { .. } | Cmd::Account { .. } | Cmd::Status { .. }
+        ),
+        "--service supports login, account, and status only"
+    );
+    anyhow::ensure!(
+        std::path::Path::new("/etc/gw/config.toml").exists(),
+        "system gateway config is missing: /etc/gw/config.toml"
+    );
+    anyhow::ensure!(
+        !matches!(&cli.cmd, Cmd::Login { env: Some(_), .. }),
+        "--service login does not support --env; use --key for a private prompt"
+    );
+    let args = service_args(std::env::args_os().skip(1));
+    Ok(std::process::Command::new("sudo")
+        .args(["-H", "-u", "llm-gateway", "--"])
+        .arg(std::env::current_exe()?)
+        .args(["--config", "/etc/gw/config.toml"])
+        .args(args)
+        .status()?)
+}
+
 fn main() -> anyhow::Result<()> {
     // Die quietly when stdout closes early (`gw status | head`) instead of panicking in println!.
     // SAFETY: restoring the default disposition of a signal is async-signal-safe and runs
@@ -278,6 +319,10 @@ fn main() -> anyhow::Result<()> {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
     let cli = Cli::parse();
+    if cli.service {
+        let status = service_admin(&cli)?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
     if let Cmd::Agy(command) = cli.cmd {
         return gw::agy::run(command, &gw::connect::home()?);
     }
@@ -1368,6 +1413,19 @@ mod tests {
                 ["", "y", "3"],
                 ["b", "y", "4"]
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod service_tests {
+    #[test]
+    fn service_flag_preserves_positional_values() {
+        let args =
+            ["--service", "login", "openai", "--", "--service"].map(std::ffi::OsString::from);
+        assert_eq!(
+            super::service_args(args),
+            ["login", "openai", "--", "--service"].map(std::ffi::OsString::from)
         );
     }
 }

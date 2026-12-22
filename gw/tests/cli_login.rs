@@ -173,3 +173,26 @@ fn status_flags_a_key_stored_under_a_subscription_provider() {
         "{text}"
     );
 }
+
+#[test]
+fn service_admin_rejects_non_admin_commands_and_config_override() {
+    let output = Command::new(env!("CARGO_BIN_EXE_gw"))
+        .args(["--service", "serve"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("supports login, account, and status only"));
+    let output = Command::new(env!("CARGO_BIN_EXE_gw"))
+        .args([
+            "--service",
+            "--config",
+            "/tmp/not-a-service-config",
+            "account",
+            "list",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be used with"));
+}
