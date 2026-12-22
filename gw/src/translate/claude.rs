@@ -22,7 +22,14 @@ pub fn chat_request_to_messages(chat: &Value, upstream_model: &str) -> Result<Va
         match role {
             "system" | "developer" => {
                 let text = text_of(message.get("content"));
-                if !text.is_empty() {
+                // A later one stays in place: growing `system` would rewrite the whole cache.
+                if !text.is_empty() && !turns.is_empty() {
+                    push_turn(
+                        &mut turns,
+                        "user",
+                        vec![json!({ "type": "text", "text": text })],
+                    );
+                } else if !text.is_empty() {
                     system.push(json!({ "type": "text", "text": text }));
                 }
             }
@@ -46,7 +53,7 @@ pub fn chat_request_to_messages(chat: &Value, upstream_model: &str) -> Result<Va
                 let block = json!({
                     "type": "tool_result",
                     "tool_use_id": id,
-                    "content": text_of(message.get("content")),
+                    "content": tool_result_content(message.get("content")),
                 });
                 push_turn(&mut turns, "user", vec![block]);
             }
@@ -104,6 +111,16 @@ pub fn chat_request_to_messages(chat: &Value, upstream_model: &str) -> Result<Va
     let stream = chat.get("stream").and_then(Value::as_bool).unwrap_or(false);
     body.insert("stream".into(), json!(stream));
     Ok(Value::Object(body))
+}
+
+/// Text, unless the tool returned an image; flattening that would bill it as base64 text.
+fn tool_result_content(content: Option<&Value>) -> Value {
+    let blocks = content_blocks(content);
+    if blocks.iter().any(|block| block["type"] == "image") {
+        Value::Array(blocks)
+    } else {
+        Value::String(text_of(content))
+    }
 }
 
 /// Merge into the previous turn when the role repeats; Messages needs alternation.
@@ -189,7 +206,7 @@ fn messages_tool(tool: &Value) -> Option<Value> {
     let function = tool.get("function")?;
     let mut out = Map::new();
     out.insert("name".into(), function.get("name")?.clone());
-    if let Some(description) = function.get("description") {
+    if let Some(description) = function.get("description").filter(|d| d.is_string()) {
         out.insert("description".into(), description.clone());
     }
     let schema = function
@@ -439,6 +456,13 @@ impl MessagesToChat {
         if self.done {
             return Vec::new();
         }
+        // No stop reason means the reply was cut off; calling it complete would pass off
+        // partial text or half a tool call as final.
+        if self.stop.is_none() {
+            self.done = true;
+            let error = json!({ "error": { "message": "upstream stream ended early", "type": "upstream_error" } });
+            return format!("data: {error}\n\ndata: [DONE]\n\n").into_bytes();
+        }
         self.close()
     }
 }
@@ -446,6 +470,37 @@ impl MessagesToChat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn later_instructions_and_tool_images_keep_their_place() {
+        let body = chat_request_to_messages(
+            &json!({ "messages": [
+                { "role": "developer", "content": "base" },
+                { "role": "user", "content": "hi" },
+                { "role": "assistant", "content": "ok" },
+                { "role": "developer", "content": "mode changed" },
+                { "role": "tool", "tool_call_id": "t", "content": [
+                    { "type": "image_url", "image_url": { "url": "data:image/png;base64,AA==" } } ] },
+            ] }),
+            "m",
+        )
+        .unwrap();
+        assert_eq!(body["system"].as_array().unwrap().len(), 1);
+        assert_eq!(body["messages"][2]["content"][0]["text"], "mode changed");
+        assert_eq!(
+            body["messages"][2]["content"][1]["content"][0]["type"],
+            "image"
+        );
+    }
+
+    #[test]
+    fn a_cut_off_stream_is_an_error_not_a_completion() {
+        let mut stream = MessagesToChat::new("m", true);
+        stream.push_event(r#"{"type":"message_start","message":{"id":"m"}}"#);
+        let out = String::from_utf8(stream.finish()).unwrap();
+        assert!(out.contains("ended early"), "{out}");
+        assert!(!out.contains("finish_reason\":\"stop"), "{out}");
+    }
 
     #[test]
     fn usage_totals_saturate_instead_of_wrapping() {

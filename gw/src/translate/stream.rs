@@ -288,6 +288,17 @@ impl ResponsesStream {
         out
     }
 
+    /// End the stream as failed, the event Responses clients read the reason from.
+    pub fn fail(&mut self, message: &str) -> Vec<u8> {
+        let mut out = self.start();
+        self.done = true;
+        let mut response = self.response("failed", Vec::new());
+        response["error"] = json!({ "code": "upstream_error", "message": message });
+        out.extend(self.event("response.failed", json!({ "response": response })));
+        out.extend_from_slice(b"data: [DONE]\n\n");
+        out
+    }
+
     /// Feed one Chat SSE payload and get the Responses events it produces.
     pub fn push_chunk(&mut self, data: &str) -> Vec<u8> {
         let mut out = self.start();

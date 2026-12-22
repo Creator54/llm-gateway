@@ -292,7 +292,8 @@ impl Decoder {
             };
             if value.get("error").is_some() {
                 self.done = true;
-                out.extend(self.error_frame(&value.to_string()));
+                let message = value.pointer("/error/message").and_then(Value::as_str);
+                out.extend(self.error_frame(message.unwrap_or("upstream error")));
                 return out;
             }
             let payload = serde_json::to_string(&value).unwrap_or_default();
@@ -315,23 +316,22 @@ impl Decoder {
         }
     }
 
-    fn error_frame(&self, message: &str) -> Vec<u8> {
+    fn error_frame(&mut self, message: &str) -> Vec<u8> {
+        if let Encoder::Responses(stream) = &mut self.encoder {
+            return stream.fail(message);
+        }
         let error = crate::translate::Error::bad_gateway(message);
-        let inbound = match self.encoder {
-            Encoder::Responses(_) => crate::translate::Inbound::Responses,
-            Encoder::Messages(_) => crate::translate::Inbound::Messages,
-        };
-        let body = serde_json::to_string(&error.to_body(inbound)).unwrap_or_default();
+        let body = error.to_body(crate::translate::Inbound::Messages);
         format!("event: error\ndata: {body}\n\n").into_bytes()
     }
 }
 
-pub(super) fn translated_stream(
+pub(super) fn translated_stream<E: Send + 'static>(
     req: &Request,
-    response: reqwest::Response,
+    upstream: impl futures_util::Stream<Item = Result<Bytes, E>> + Send + 'static,
 ) -> BoxStream<'static, Result<Bytes, std::io::Error>> {
     let decoder = Decoder::new(req);
-    let upstream = response.bytes_stream().boxed();
+    let upstream = upstream.boxed();
     futures_util::stream::unfold(
         (decoder, upstream),
         |(mut decoder, mut upstream)| async move {
@@ -348,7 +348,7 @@ pub(super) fn translated_stream(
                     }
                     Some(Err(_)) => {
                         return Some((
-                            Err(std::io::Error::other("opencode upstream stream failed")),
+                            Err(std::io::Error::other("upstream stream failed")),
                             (decoder, upstream),
                         ));
                     }

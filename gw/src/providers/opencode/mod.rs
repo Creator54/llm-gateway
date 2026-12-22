@@ -117,7 +117,7 @@ impl Opencode {
         Ok(Reply {
             status,
             headers: stream_headers(),
-            body: translated_stream(req, response),
+            body: translated_stream(req, response.bytes_stream()),
         })
     }
 

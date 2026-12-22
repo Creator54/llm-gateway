@@ -87,7 +87,7 @@ struct Plan {
 }
 
 /// How to answer a Chat caller.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ChatReply {
     model: String,
     include_usage: bool,
@@ -115,7 +115,13 @@ impl Provider for Anthropic {
             }
             let reply = reply(resp, plan.stream, plan.renames).await?;
             match plan.chat {
-                Some(chat) => to_chat(reply, plan.stream, chat).await,
+                Some(chat) => {
+                    let reply = to_chat(reply, plan.stream, chat).await?;
+                    match req.inbound {
+                        Inbound::Responses => to_responses(req, reply).await,
+                        _ => Ok(reply),
+                    }
+                }
                 None => Ok(reply),
             }
         })
@@ -243,12 +249,6 @@ fn plan(
     fast: bool,
     cache: &crate::cache::Options,
 ) -> Result<Plan, Failure> {
-    if req.inbound == Inbound::Responses {
-        return Err(fatal(
-            req.inbound,
-            "this provider accepts only the Messages and Chat protocols",
-        ));
-    }
     let url = messages_url(base_url).map_err(|e| fatal(req.inbound, &e))?;
     let first_party = first_party(&url);
     let oauth = matches!(account.credential, Credential::OAuth { .. });
@@ -260,12 +260,19 @@ fn plan(
     }
     let mut caller: Map<String, Value> = serde_json::from_slice(&req.body)
         .map_err(|_| fatal(req.inbound, "request body is not a JSON object"))?;
-    let chat = if req.inbound == Inbound::Chat {
-        let source = Value::Object(caller);
-        let include_usage = source
-            .pointer("/stream_options/include_usage")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+    // Responses callers go through Chat on the way in and out.
+    let chat = if req.inbound != Inbound::Messages {
+        let mut source = Value::Object(caller);
+        if req.inbound == Inbound::Responses {
+            source =
+                responses_source(&source, &req.model).map_err(|e| translated(req.inbound, &e))?;
+        }
+        // The Responses reply always reports usage.
+        let include_usage = req.inbound == Inbound::Responses
+            || source
+                .pointer("/stream_options/include_usage")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
         let model = source
             .get("model")
             .and_then(Value::as_str)
@@ -328,6 +335,47 @@ fn translated(inbound: Inbound, error: &TranslateError) -> Failure {
     }
 }
 
+/// A Responses body as Chat, keeping what only Messages can carry.
+fn responses_source(request: &Value, model: &str) -> Result<Value, TranslateError> {
+    // Another provider's hidden state, after a model switch or failover; nothing to replay.
+    let mut request = request.clone();
+    if let Some(input) = request.get_mut("input").and_then(Value::as_array_mut) {
+        input
+            .retain(|item| !matches!(item["type"].as_str(), Some("reasoning" | "web_search_call")));
+    }
+    let mut chat = crate::translate::responses_to_chat(&request, model)?;
+    // Codex sends no limit, and the Chat default of 8k cuts large edits off.
+    if chat.get("max_tokens").is_none_or(Value::is_null) {
+        chat["max_tokens"] = json!(32_000);
+    }
+    // Chat tool results are text only, so put returned images back as parts.
+    let input = request.get("input").and_then(Value::as_array);
+    for item in input.into_iter().flatten() {
+        let Some(parts) = item.get("output").and_then(Value::as_array) else {
+            continue;
+        };
+        if !parts.iter().any(|part| part["type"] == "input_image") {
+            continue;
+        }
+        let parts: Vec<Value> = parts
+            .iter()
+            .map(|part| match part["type"].as_str() {
+                Some("input_image") => {
+                    json!({ "type": "image_url", "image_url": { "url": part["image_url"] } })
+                }
+                _ => json!({ "type": "text", "text": part["text"] }),
+            })
+            .collect();
+        let messages = chat["messages"].as_array_mut().into_iter().flatten();
+        for message in messages {
+            if message["role"] == "tool" && message["tool_call_id"] == item["call_id"] {
+                message["content"] = Value::Array(parts.clone());
+            }
+        }
+    }
+    Ok(chat)
+}
+
 /// A successful Messages reply re-encoded for a Chat caller.
 async fn to_chat(reply: Reply, stream: bool, chat: ChatReply) -> Result<Reply, Failure> {
     let mut headers = HeaderMap::new();
@@ -363,6 +411,32 @@ async fn to_chat(reply: Reply, stream: bool, chat: ChatReply) -> Result<Reply, F
         headers,
         body,
     })
+}
+
+/// The Chat reply from [`to_chat`] re-encoded for a Responses caller.
+async fn to_responses(req: &Request, mut reply: Reply) -> Result<Reply, Failure> {
+    let sse = reply
+        .headers
+        .get(http::header::CONTENT_TYPE)
+        .is_some_and(|value| value == "text/event-stream");
+    if sse {
+        reply.body = super::chat::translated_stream(req, reply.body);
+        return Ok(reply);
+    }
+    if !reply.status.is_success() {
+        return Ok(reply);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = reply.body.next().await {
+        bytes.extend_from_slice(&chunk.map_err(|_| Failure::Retryable)?);
+    }
+    let chat: Value = serde_json::from_slice(&bytes).map_err(|_| Failure::Retryable)?;
+    let request: Value = serde_json::from_slice(&req.body).unwrap_or_default();
+    let out = crate::translate::chat_to_responses(&chat, &req.model, &request)
+        .map_err(|_| Failure::Retryable)?;
+    let out = Bytes::from(out.to_string());
+    reply.body = Box::pin(futures_util::stream::once(async move { Ok(out) }));
+    Ok(reply)
 }
 
 /// Messages SSE re-encoded as Chat completion chunks.
@@ -1303,6 +1377,27 @@ mod tests {
     }
 
     #[test]
+    fn codex_history_reaches_claude_intact() {
+        let chat = responses_source(
+            &json!({ "input": [
+                { "type": "message", "role": "user", "content": "look" },
+                { "type": "reasoning", "summary": [] },
+                { "type": "function_call", "call_id": "c", "name": "view_image", "arguments": "{}" },
+                { "type": "function_call_output", "call_id": "c", "output": [
+                    { "type": "input_image", "image_url": "data:image/png;base64,AA==" } ] },
+            ] }),
+            "claude",
+        )
+        .unwrap();
+        assert_eq!(chat["max_tokens"], 32_000);
+        let body = crate::translate::chat_request_to_messages(&chat, "claude").unwrap();
+        assert_eq!(
+            body["messages"][2]["content"][0]["content"][0]["type"],
+            "image"
+        );
+    }
+
+    #[test]
     fn normalizes_base_urls() {
         for base in [
             "https://api.anthropic.com",
@@ -1627,27 +1722,63 @@ mod tests {
         assert!(!marked(&Options::parity()));
     }
 
-    #[test]
-    fn responses_inbound_is_refused_before_io() {
-        let req = request(
-            Inbound::Responses,
-            json!({ "model": "m", "messages": [{ "role": "user", "content": "hi" }] }),
-        );
-        let failure = plan(
+    #[tokio::test]
+    async fn responses_caller_gets_a_responses_reply_with_cache_usage() {
+        let chat = ChatReply {
+            model: "claude".into(),
+            include_usage: true,
+        };
+        let plan = plan(
             "https://api.anthropic.com",
-            &req,
+            &request(
+                Inbound::Responses,
+                json!({ "model": "claude", "instructions": "be brief", "input": "hi" }),
+            ),
             &key_account(),
             false,
             &Options::default(),
         )
-        .unwrap_err();
-        match failure {
-            Failure::Fatal { status, body } => {
-                assert_eq!(status, StatusCode::BAD_REQUEST);
-                let body: Value = serde_json::from_slice(&body).unwrap();
-                assert_eq!(body["error"]["type"], "invalid_request_error");
+        .unwrap();
+        let wire: Value = serde_json::from_slice(&plan.body).unwrap();
+        assert_eq!(wire["system"][0]["text"], "be brief");
+        assert!(wire["system"][0]["cache_control"].is_object());
+
+        for stream in [false, true] {
+            let body = if stream {
+                concat!(
+                    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"usage\":{\"input_tokens\":3,\"cache_read_input_tokens\":90,\"cache_creation_input_tokens\":7}}}\n\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"yo\"}}\n\n",
+                    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+                    "data: {\"type\":\"message_stop\"}\n\n",
+                )
+                .to_owned()
+            } else {
+                json!({ "id": "m", "content": [{ "type": "text", "text": "yo" }], "stop_reason": "end_turn",
+                    "usage": { "input_tokens": 3, "output_tokens": 2, "cache_read_input_tokens": 90, "cache_creation_input_tokens": 7 } })
+                .to_string()
+            };
+            let mut headers = HeaderMap::new();
+            if stream {
+                headers.insert(
+                    http::header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/event-stream"),
+                );
             }
-            other => panic!("unexpected {other:?}"),
+            let upstream = Reply {
+                status: StatusCode::OK,
+                headers,
+                body: Box::pin(futures_util::stream::once(
+                    async move { Ok(Bytes::from(body)) },
+                )),
+            };
+            let req = request(Inbound::Responses, json!({ "input": "hi" }));
+            let reply = to_chat(upstream, stream, chat.clone()).await.unwrap();
+            let out = body_of(to_responses(&req, reply).await.unwrap()).await;
+            let out = String::from_utf8(out.to_vec()).unwrap();
+            assert!(out.contains("yo"), "{out}");
+            assert!(out.contains(r#""cached_tokens":90"#), "{out}");
+            assert!(out.contains(r#""cache_write_tokens":7"#), "{out}");
+            assert_eq!(out.contains("response.completed"), stream, "{out}");
         }
     }
 
