@@ -509,7 +509,9 @@ async fn transformed(State(st): State<Arc<Gateway>>, req: Request) -> Response {
     };
     if !plan.body.is_empty() && plan.method != axum::http::Method::HEAD {
         let before = plan.body.len();
-        if let Some((body, applied)) = st.edit(&plan.body, family(&plan.path_and_query)) {
+        if let Some((body, applied)) =
+            st.edit(&plan.body, &plan.headers, family(&plan.path_and_query))
+        {
             let saved = before.saturating_sub(body.len()) as u64;
             for name in &applied {
                 st.metrics
@@ -538,7 +540,7 @@ async fn count_tokens(State(st): State<Arc<Gateway>>, req: Request) -> Response 
         Err(response) => return *response,
     };
     let count = tokens::estimate(&plan.body);
-    let info = st.info(&plan.body);
+    let info = st.info(&plan.body, &plan.headers);
     let mut response = Response::new(Body::from(tokens::response(count)));
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -610,8 +612,16 @@ async fn list_models(State(st): State<Arc<Gateway>>, req: Request) -> Response {
 
 impl Gateway {
     /// Cache and tidy edits; `None` when nothing changed and the bytes stand.
-    fn edit(&self, body: &Bytes, family: cache::Family) -> Option<(Bytes, Vec<&'static str>)> {
-        let session = session_key(body);
+    fn edit(
+        &self,
+        body: &Bytes,
+        headers: &HeaderMap,
+        family: cache::Family,
+    ) -> Option<(Bytes, Vec<&'static str>)> {
+        let mut session = session_key(body);
+        if session.is_empty() {
+            session = header_session(headers);
+        }
         let known = |model: &str| self.cache_key_support(model);
         let marked = cache::rewrite(body, family, &self.cache, &session, known);
         let mut applied = Vec::new();
@@ -676,8 +686,11 @@ impl Gateway {
     }
 
     /// What the client asked for, with a bare model id resolved to a provider.
-    fn info(&self, body: &[u8]) -> RequestInfo {
+    fn info(&self, body: &[u8], headers: &HeaderMap) -> RequestInfo {
         let mut info = RequestInfo::of(body);
+        if info.session.is_empty() {
+            info.session = header_session(headers);
+        }
         if info.provider.is_empty() && !info.model.is_empty() {
             if let Some((provider, model)) = self.resolve_bare(&info.model) {
                 info.provider = provider;
@@ -845,7 +858,7 @@ impl Gateway {
     async fn send(&self, plan: Plan) -> Response {
         let started = Instant::now();
         let Some(base) = self.fallback.as_deref() else {
-            let info = self.info(&plan.body);
+            let info = self.info(&plan.body, &plan.headers);
             return if info.model.is_empty() {
                 json_error(StatusCode::BAD_GATEWAY, "no upstream configured")
             } else {
@@ -892,7 +905,7 @@ impl Gateway {
             Err(e) => {
                 tracing::warn!(url = %url, error = %e, "upstream request failed");
                 let status = StatusCode::BAD_GATEWAY;
-                let info = self.info(&plan.body);
+                let info = self.info(&plan.body, &plan.headers);
                 self.finish(
                     &plan.path_and_query,
                     &info,
@@ -920,7 +933,7 @@ impl Gateway {
             _ => return None,
         };
         let shape = wire(inbound);
-        let info = self.info(&plan.body);
+        let info = self.info(&plan.body, &plan.headers);
         let Some(route) = self.route(&info) else {
             // Unknown combos must not fall through to plain forwarding.
             return (info.provider == "combo").then(|| {
@@ -1524,7 +1537,7 @@ impl Gateway {
         target: &combo::Target,
     ) -> Response {
         let status = StatusCode::from_u16(reply.status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-        let mut info = self.info(&plan.body);
+        let mut info = self.info(&plan.body, &plan.headers);
         // Label the counters with the account that actually served this request.
         info.account = account.to_owned();
         // A combo request counts under the provider model that really answered it.
@@ -1574,7 +1587,7 @@ impl Gateway {
     fn reply(&self, upstream: reqwest::Response, plan: Plan, started: Instant) -> Response {
         let status =
             StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-        let info = self.info(&plan.body);
+        let info = self.info(&plan.body, &plan.headers);
         let sse = is_event_stream(upstream.headers());
         let buffered = upstream
             .headers()
@@ -1825,6 +1838,24 @@ fn session_of(value: &Value) -> String {
         }
     }
     String::new()
+}
+
+/// The session from the headers pi, codex, opencode and Claude Code send, for bodies naming none.
+/// `x-client-request-id` is left out: some clients change it on every request.
+fn header_session(headers: &HeaderMap) -> String {
+    [
+        "session_id",
+        "session-id",
+        "x-session-affinity",
+        "x-session-id",
+        "x-claude-code-session-id",
+    ]
+    .iter()
+    .filter_map(|name| headers.get(*name)?.to_str().ok())
+    .map(str::trim)
+    .find(|value| !value.is_empty() && value.len() <= 256)
+    .unwrap_or_default()
+    .to_owned()
 }
 
 /// Hash of what an upstream can serve from cache. Unparsable bodies have none.
@@ -2300,6 +2331,20 @@ mod tests {
     use serde_json::{json, Value};
 
     #[test]
+    fn session_comes_from_client_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-client-request-id",
+            HeaderValue::from_static("per-request"),
+        );
+        assert_eq!(header_session(&headers), "");
+        headers.insert("x-claude-code-session-id", HeaderValue::from_static(" cc "));
+        assert_eq!(header_session(&headers), "cc");
+        headers.insert("session_id", HeaderValue::from_static("pi"));
+        assert_eq!(header_session(&headers), "pi");
+    }
+
+    #[test]
     fn only_missing_models_count_as_unavailable() {
         let bad = StatusCode::BAD_REQUEST;
         assert!(model_unavailable(StatusCode::NOT_FOUND, b"{}"));
@@ -2487,7 +2532,7 @@ mod tests {
     fn routed(cfg: &Config, model: &str) -> (RequestInfo, Vec<String>) {
         let st = Gateway::new(cfg).expect("gateway");
         let body = json!({ "model": model }).to_string();
-        let info = st.info(body.as_bytes());
+        let info = st.info(body.as_bytes(), &HeaderMap::new());
         let route = st.route(&info).expect("routed");
         let targets = route
             .targets
@@ -2664,7 +2709,10 @@ mod tests {
             let later = Instant::now() + Duration::from_secs(600);
             pool.restore_cooldown("command-code", "cmd1", later, pool::Reason::Quota);
         }
-        let info = st.info(json!({ "model": "haiku" }).to_string().as_bytes());
+        let info = st.info(
+            json!({ "model": "haiku" }).to_string().as_bytes(),
+            &HeaderMap::new(),
+        );
         assert_eq!(
             (info.provider.as_str(), info.model.as_str()),
             ("kiro", "claude-haiku-4.5")
@@ -2679,7 +2727,7 @@ mod tests {
         };
         let st = Gateway::new(&cfg).expect("gateway");
         let body = json!({ "model": "gpt-6.1-sol" }).to_string();
-        let info = st.info(body.as_bytes());
+        let info = st.info(body.as_bytes(), &HeaderMap::new());
         assert_eq!(info.provider, "");
         assert!(st.route(&info).is_none());
     }
