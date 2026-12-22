@@ -31,7 +31,7 @@ pub struct Options {
     /// Repair breakpoint TTL order.
     pub ttl_order: bool,
     /// Use the 1h TTL on breakpoints this module adds, so a pause of up to an
-    /// hour still hits; writes cost 2x input instead of 1.25x.
+    /// hour still hits; writes cost 2x input instead of 1.25x. Off by default.
     pub ttl_1h: bool,
     /// Strip per-turn churn from a pi `<session-overview>` block.
     pub strip_volatile: bool,
@@ -45,7 +45,7 @@ impl Default for Options {
         Self {
             markers: true,
             ttl_order: true,
-            ttl_1h: true,
+            ttl_1h: false,
             strip_volatile: true,
             openai_cache_key: true,
         }
@@ -640,18 +640,18 @@ mod tests {
             block(&out, Spot::Tool(1)).unwrap()["cache_control"]["type"],
             "ephemeral"
         );
-        // Added breakpoints default to the 1h TTL.
-        for spot in breakpoints(&out) {
-            assert_eq!(block(&out, spot).unwrap()["cache_control"]["ttl"], "1h");
-        }
-        let short = Options {
-            ttl_1h: false,
-            ..Options::default()
-        };
-        let out = anthropic_messages(sample(), &short);
+        // The 1h TTL is opt-in.
         assert!(block(&out, Spot::Tool(1)).unwrap()["cache_control"]
             .get("ttl")
             .is_none());
+        let long = Options {
+            ttl_1h: true,
+            ..Options::default()
+        };
+        let out = anthropic_messages(sample(), &long);
+        for spot in breakpoints(&out) {
+            assert_eq!(block(&out, spot).unwrap()["cache_control"]["ttl"], "1h");
+        }
     }
 
     #[test]
